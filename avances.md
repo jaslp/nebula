@@ -9,6 +9,228 @@
 > pesado. Evidencia de comportamiento obtenida con REA sobre `nebulb2.exe` y
 > `fblib.dll`.
 
+### Importación RAW y precisión (28/11/2026)
+- Se admite selección múltiple, importación recursiva de carpetas y arrastrar
+  archivos. La lista incluye RAW de Sony, Nikon, Canon, Olympus/OM System,
+  Fujifilm, Panasonic, Pentax, Samsung y DNG.
+- RAW se decodifica, demosaica y calibra en espacio lineal con `rawler`; los
+  fotogramas y las etapas GPU usan RGBA `f32`, sin cuantización intermedia a
+  8 bits.
+- La exportación PNG es de 16 bits por canal. La conversión a 8 bits queda
+  limitada a la vista previa; imágenes SDR se linealizan al importar y se
+  vuelven a codificar a sRGB al exportar.
+
+### Apilado (implementación actual)
+- Modo cielo: detección de estrellas brillantes, estimación de similitud
+  (rotación, escala y traslación), remuestreo bilineal y máscara de cobertura.
+- El shader combina mediante centro robusto de tres grupos temporales
+  intercalados y dispersión robusta por mediana de grupos; clips por luminancia
+  en dos iteraciones y promedia RGBA de las muestras aceptadas. El rechazo se
+  desactiva si algún grupo tiene menos de dos muestras (menos de seis tomas).
+- Modo trazas: composición de máximo por canal, sin alineación.
+- El procesamiento GPU usa teselas limitadas por los buffers/workgroups del
+  adapter y dos slots para encolar computación y readback. Las métricas separan
+  registro, preparación/encolado CPU y espera acumulada de GPU/readback; no son
+  una medición aislada de duración del shader.
+- La máscara manual de suelo conserva la primera toma bajo una línea horizontal
+  ajustable y permite feather. El editor añade capas independientes de cielo y
+  sobre-horizonte con pinceles de añadir/borrar, autorrelleno limitado por radio y
+  contraste, color/opacidad/visibilidad y limpieza por capa.
+- Los radios de ambos pinceles y el de autorrelleno se guardan en
+  `%APPDATA%\Nebula\brush-settings.ini` (con `%LOCALAPPDATA%` como alternativa).
+  Las capas usan un byte por píxel y se muestran como una superposición; cambiar
+  estilo/visibilidad no vuelve a apilar.
+- Refinar cielo suaviza bordes según la sensibilidad y vuelve a calcular el
+  apilado con esa máscara. Los indicadores de recorte de luces/sombras son
+  superposiciones independientes (umbrales de visualización, no recuperación RAW).
+- Limitaciones pendientes: distorsión óptica y transformaciones afines,
+  máscara de rechazo visual y validación de rendimiento/calidad con secuencias
+  RAW reales.
+
+### Revelado: estado actual y evidencia REA (29/11/2026)
+
+**Estado actual en Nebula (leído del código):**
+- `shaders/develop.wgsl`: ganancias de balance de blancos, niveles y gamma sobre
+  RGB; el alfa/cobertura permanece intacto. `tone.rs` aplica exposición, curvas
+  tonales, intensidad y saturación después del pase GPU.
+- `GpuContext::develop()` reutiliza el pipeline creado al inicializar `GpuContext`;
+  procesa teselas limitadas por los buffers/workgroups del adapter y evita clonar
+  el frame de origen. El readback por tesela sigue siendo síncrono.
+- `main.rs`: una sola imagen puede previsualizarse y revelarse sin apilar. Con varias
+  tomas, usa el apilado si está disponible; si no, solo muestra la primera. Los
+  controles actualizan la vista previa al terminar el arrastre (o cambio de valor),
+  con un breve debounce, y el botón permite forzar el revelado. Importar una imagen
+  muestra inicialmente el original sin lanzar el revelado automáticamente. La
+  textura de vista previa y el overlay conservan el aspecto y se limitan a 4096 px
+  (o al máximo menor anunciado por la GPU); el frame de trabajo no se reduce.
+- Siguen pendientes contaminación lumínica, viñeteo y refinado de máscara de cielo.
+
+**Evidencia REA sobre `fblib.dll` (revelado):**
+- API pública `fb::` (envoltorios finos sobre un motor singleton):
+  `Get/SetDevelopmentParam`, `ResetDevelopmentParams(AdjustmentType, bool)`,
+  `LoadProjectDevelopmentParams`, `Convert_WBTemperature_*`, `Convert_WBTint_*`,
+  `GetLightPollutionReductionMax`, `GetVignettingBestExponentialParams`,
+  `UpdateSkyMask`, `SkyMaskRefinementSensitivity`.
+- `SetDevelopmentParam(tipo, v1, v2)` encola un comando (tipo 2) con
+  `{tipo, v1, v2}` hacia el motor. Si el modo del motor (`+0x18e4`) es 1 o 2, el
+  tipo es < 10 y el flag `+0x1870` está activo, el tipo se desplaza +43 (hay un
+  segundo juego de parámetros; la función exacta de esa rama no está confirmada).
+- `GetDevelopmentParam` lee de un almacén global los tipos 22–71 marcados en el
+  bitmask `0x3fe7c001fffff`; el resto, del almacén según modo/flag.
+- `ResetDevelopmentParams` lanza un hilo de trabajo que ejecuta el reset real,
+  por grupo de ajustes (`AdjustmentType`).
+
+**Balance de blancos (conversiones descompiladas, tablas leídas de la imagen):**
+- Esquema común: relativo `rel` en [-1, 1] → `v = (rel + 1) / 2`, repartido en
+  tramos lineales; cada tramo consume una fracción `v` y aporta unidades absolutas.
+- Temperatura (inicio 2000 K, rango 2000–30000 K, 4 tramos, anchuras
+  0.50 / 0.25 / 0.15 / 0.10):
+
+  | Variante | Tramo 1 | Tramo 2 | Tramo 3 | Tramo 4 |
+  |---|---|---|---|---|
+  | A (pública, flag ≠ 0) | 5000 | 3000 | 3000 | 17000 |
+  | B (la usa el modo manual del motor) | 3454.03 | 4545.97 | 3000 | 17000 |
+
+  Con A: rel 0 → 7000 K; rel 0.5 → 10000 K. Con flag 0 devuelve `rel × 100`.
+- Tinte (3 tramos, anchuras 0.17 / 0.66 / 0.17, aportes 50 / 100 / 50): variante A
+  de −100 a 100 (rel 0 → 0); variante B de −112.99 a 87.01. Con flag 0, `rel × 100`.
+- Las inversas (absoluto → relativo) están descompiladas y coinciden con la
+  derivación analítica.
+
+**Ganancias del balance de blancos (descompiladas: `FUN_180360660`):**
+- Entrada en modo manual: temperatura y tinte en porcentaje (−100..100), más dos
+  desplazamientos opcionales (`temp_shift`, `tint_shift`, también en porcentaje).
+  Los modos 1 y 2 sustituyen temperatura y tinte por dos pares guardados en el
+  motor (`+0x4f0/0x4f8` y `+0x4e0/0x4e8`; su significado, p. ej. «de cámara» o
+  «automático», no está confirmado) y siguen el mismo camino.
+- Pasos: (1) porcentaje → (K, tinte) con la **variante B** de `wb.rs` (0 % ≈
+  5454 K y tinte −12.99); (2) límites K 2000–30000 y tinte −112.99–87.01;
+  (3) `temp_shift`: en mired, hacia 33.3 mired (30000 K) si p > 0 o hacia 500 mired
+  (2000 K) si p < 0, hasta el 80 % del recorrido; `tint_shift`: hacia +100 o −100,
+  hasta el 50 %; (4) (K, tinte) → (x, y) por Robertson con escala de tinte 1/3000
+  en el plano uv (igual que el SDK de DNG); (5) XYZ con Y = 1 → RGB de cámara con
+  la matriz XYZ→cámara guardada en el motor (3×3 `f32` desde `+0x4ac`); (6)
+  ganancias = G/R, 1, G/B, 1, divididas por la menor para que mínimo sea 1.
+- Si el RGB de cámara del iluminante no es representable (R/G o B/G ≤ 1e-5), la
+  DLL no actualiza las ganancias y conserva el último (K, tinte) válido
+  (`+0x500/+0x508`). Al final reconvierte K y tinte a porcentaje.
+- La tabla de Robertson (31 filas: mired, u, v, pendiente) está leída de la DLL
+  (`0x1807a1b70`).
+
+**Valores por defecto de parámetros (descompilado: `FUN_1803f6980`):**
+- Sin proyecto cargado o con tipo ≥ 100, `GetDevelopmentParam` devuelve: 50 para los
+  tipos 23, 28, 32, 42, 64 y 67; 3 para el 24; 100 para el 31, 35, 60, 66 y 69; 0
+  para el resto. Hay hasta 100 tipos por conjunto y tres conjuntos (modos 0, 1 y 2);
+  los tipos 43–52 tienen almacenes propios para los modos 1 y 2. Qué parámetro
+  corresponde a cada número aún no está identificado.
+
+**Curvas tonales: `FUN_1803482b0` (descompilada completa, 29/11/2026):**
+- Construye las LUT de revelado a partir de los parámetros del motor. Cada valor es
+  la **suma de dos parámetros guardados** (offsets `+0xbb0…` y `+0xfb8…`, separados
+  siempre 0x408 bytes; qué es cada uno no está confirmado). Orden de almacenamiento
+  (paso 0x18): exposición `+0xbb0`, contraste `+0xbc8`, luces `+0xbe0`, sombras
+  `+0xbf8`, blancos `+0xc10`, negros `+0xc28`, vibrance `+0xc40`.
+- Escalas: exposición en EV, limitada a [−5, 5], ganancia `g = 2^EV`. El resto en
+  porcentaje: `p = (suma)·0.01` limitado a [−1, 1]; si |p| ≤ 1e-5 la curva no se
+  construye (excepto contraste, ver abajo).
+- Cada LUT usa un dominio de 160000 entradas (65536 para el rango normal y 94464
+  más de margen por encima del blanco) con salida entera de 20 bits (0..1048575).
+- **Blancos** (cerrado): `G = 2^(2·p)` si p ≤ 0 o `2^(2.5·p)` si p > 0;
+  `salida[i] = i·(1 + (G−1)·W[i])`, y por encima del rango normal `salida = entrada·G`.
+  `W[i]` es una tabla de pesos de 65536 floats (`DAT_180881ba8`) rellenada en
+  tiempo de ejecución por otra función (sin localizar).
+- **Negros** (cerrado salvo la tabla): `G = 2^(4·p)` si p ≤ 0 o `2^(2·p)` si p > 0;
+  misma fórmula con su tabla `W` (`DAT_180881b48` para p ≥ 0, `DAT_180881bf0` para
+  p < 0; sin localizar el relleno).
+- **Exposición:** si EV ≤ 0 es lineal: puntos (0, 0) → (1048575, g·1048575). Si EV > 0
+  usa puntos de control con hombro de luces: (0, 0), (32767.5/g, 32767.5),
+  (65535·(1+0.1·b)/g, 65535·(1+0.1·b)), (58982, 58981.5), (65535·(1+0.5·a), mismo
+  valor), con `a = g/4 − 1` (si g ≥ 4, si no 0) y `b = g/6 − 1` (si g ≥ 6, si no 0).
+- **Luces / sombras / contraste** (puntos de control, curvas sin resolver). Cada
+  punto es (x, y) en escala de 16 bits:
+  - Luces: (0,0), (13107,13107), (22937,22937), (32767.5 − 30584.6·p,
+    32767.5 + 30584.6·p), (49151,49151), (65535,65535).
+  - Sombras: (0,0), (398,398), (8191.9 − 5560.8·p, 8191.9 + 5560.8·p), (10485,10485),
+    (9338,9338), (8191,8191), (65535,65535).
+  - Contraste: se usa `q = 0.55·p + 0.25` (con p = 0, q = 0.25: **siempre hay una
+    curva S base**, no es identidad); puntos (0,0), (163,163),
+    (1638.4·(1+q), 1638.4·(1−q)), (3276,3276), y en el segundo tramo
+    (34405.9 − 31129.1·q, 34405.9 + 31129.1·q), (58981,58981), (65535,65535).
+  - Con p = 0 todos los puntos de luces y sombras caen en la diagonal (identidad).
+    Para que las curvas sean funciones monótonas hace falta el evaluador
+    (`FUN_180351490`), que no está descompilado.
+- **Vibrance:** LUT de 65536 floats aparte. Si p ≤ 0: puntos (0,0), (6553, 6553.5),
+  (13107, 13107), (65535, 65535·(1+0.8·p)). Si p > 0: `g = 2^(4·p)`, puntos (0,0),
+  (16383.75/g, 16383.75), (32767.5/g, 32767.5), (65535, 65535). Después multiplica la
+  tabla por un vector de 4 constantes (`_DAT_1807d85c0`, sin leer).
+- **Combinación:** las LUT activas (blancos, luces, negros, sombras, contraste, en el
+  orden en que el código las apila) se encadenan: para cada entrada `i` se aplica
+  cada LUT y el resultado de 20 bits se reconvierte a índice con otra tabla
+  (`DAT_180881a70`) para la siguiente. Sin LUT activas, la final es la identidad
+  (`DAT_180881a40`). La exposición va aparte. La final se vuelca a
+  `curve_7_FINAL.csv` y cada curva a su CSV si hay carpeta de depuración.
+- **Resolución (29/11/2026, segunda parte):** `FUN_180352d10` (float) y `FUN_180351490`
+  (entera) son el mismo algoritmo: **curva de Bézier** de grado n = nº de puntos − 1
+  con los puntos como polígono de control (la curva no pasa por ellos), muestreada en
+  t = k/(m−1) con `m = min(param_7, Σ|Δx|)` y rellenada con tramos lineales entre
+  muestras; antes de la primera y después de la última sigue la diagonal (pendiente 1)
+  y se limita a [0, máx]. La versión entera suma 0.5. El valor por defecto de `param_7`
+  no aparece en el código descompilado.
+- **Rejilla de las LUT (`FUN_180339a40`, inicialización):** 160000 entradas que
+  cubren x en 20 bits (1.0 = 65535, máximo 1048575 = 16×). `a40` (índice → x) es una
+  Bézier con puntos (80000,80000), (159999,159999), (159999,1048575): identidad
+  hasta ~80000 y comprimida después; `a70` (x → índice, 1048576 entradas) es la
+  inversa: (80000,80000), (159999,159999), (1048575,159999). También crea una tabla
+  cúbica tipo Lab (`f(t) = cbrt(t)`, con tramo lineal bajo 0.008856, 81920 entradas).
+- **Tablas de pesos (Bézier float, máximo 1.0):** blancos `ba8` con puntos (0,0),
+  (1048,0), (1048,1), (65535,1); negros p < 0 `bf0` con (0,1), (2621,1), (2621,0),
+  (2621,0), (21626,0) y cero hasta 65535; negros p ≥ 0 `b48` con (0,1), (655,1),
+  (655,0), (655,0), (13107,0) y cero hasta 65535. Valores de referencia: blancos
+  0.89 en 32768; negros neg. 0.18 en 5000; negros pos. 0.21 en 2000.
+- **Encadenado:** blancos → luces → negros → sombras → contraste (cada una solo si
+  su curva se construyó). La exposición queda fuera de esa cadena; su LUT va aparte.
+- Ayudantes aún sin descompilar: `FUN_180354e50/1803553f0` (volcado CSV) y el
+  consumidor de `+0x1e60` (dónde se aplica la LUT final a los píxeles); constante del
+  vibrance `_DAT_1807d85c0`; valor por defecto del nº de muestras.
+- Otros hallazgos en cadenas: `highlightClipping`, `shadowClipping`,
+  `highlightRecovery`, `Image::fb_scale_colors_highlight_recovery_{clip,normal,
+  advanced}` y `Image::fb_chromatic_noise_reduction{,2}` (ruido cromático).
+
+**Implementado (nuevos, pendientes de copiar al proyecto):**
+- `src/wb.rs` y `src/wb_gains.rs`: temperatura y tinte, con tablas y ganancias
+  [R, G, B, G2] a partir de una matriz XYZ→cámara. Tests de xy de referencia,
+  desplazamientos, ganancias con matriz sRGB y mínimo = 1.
+- `src/tone.rs`: constructor de curvas Bézier, pesos de blancos/negros, las curvas de
+  blancos, luces, negros, sombras y contraste, la exposición (lineal con EV ≤ 0, con
+  hombro de luces si EV > 0), el vibrance, la rejilla real de 160000 entradas
+  (`grid`, `a40`/`a70`) y `develop_grid_lut`, que encadena las etapas igual que la DLL
+  y devuelve la LUT final con salida de 20 bits (`lookup` para consultarla). También
+  quedan versiones simplificadas de 65536 entradas (`develop_lut_65536`).
+  Diferencias con la DLL: el nº de muestras de Bézier es propio, la exposición no se
+  limita por arriba (su máximo no aparece en el código) y el vibrance va sin la
+  constante `_DAT_1807d85c0` (no pude leerla: rea dejó de responder).
+- Todo se verificó con réplicas en Python; **no se ha compilado ni ejecutado con
+  `cargo test`**. En la réplica, blancos = −100 no es monótona; no he podido
+  comprobar si es una peculiaridad real de Nebulb o un error de mi lectura.
+- La tabla de Robertson de la DLL difiere de la publicada por Adobe en al menos un
+  valor (fila 325: u = 0.24702 frente a 0.24792 de mi referencia); se usan los
+  valores de la DLL tal cual.
+
+**Pendiente de revelado (siguiente):**
+1. Localizar dónde se aplica la LUT final (`+0x1e60`) a los píxeles (¿por canal o
+   sobre luminancia?, ¿en lineal o con gamma?), cómo se usan las LUT de exposición y
+   de vibrance, y leer `_DAT_1807d85c0` (necesita reabrir rea).
+2. Lista de `DevelopmentParamType`: `FUN_18027ce80` solo encola comandos.
+3. Integrar `tone.rs` y `wb_gains.rs` en `develop.wgsl` (subir la LUT como textura o
+   buffer y aplicarla en el shader).
+4. Reducción de contaminación lumínica, viñeteo exponencial y refinado de máscara
+   de cielo.
+
+**Mejoras pendientes al revelado:**
+- Reutilizar buffers de entrada/salida y staging cuando las dimensiones no cambien.
+- Pasar los parámetros de revelado como una estructura única para ampliar el
+  pipeline sin cambiar firmas de llamadas.
+
 ### Herramientas y entorno (verificado)
 - Directorio de trabajo: `C:\proyectos\nebula`, rama Git `feature/dev`,
   remoto `origin` `git@github.com:jaslp/nebula.git` (SSH).
@@ -25,11 +247,12 @@
 | GUI | `eframe`/`egui` | 0.37.0 |
 | Compute GPU | `wgpu`/`wgpu-types` | 30.0.2 |
 | Carga/guardado de imagen | `image` | 0.25.10 |
+| Decodificación RAW | `rawler` | 0.8.0 |
 | Diálogos de archivo | `rfd` | 0.15.4 |
 | Sondeo GPU | `pollster` | 0.4.0 |
 | Conversión de buffers | `bytemuck` | 1.25.2 |
 | Errores | `anyhow` | 1.0.105 |
-| Sin usar (advertencias) | `chrono`, `serde`, `serde_json` | — |
+| Dependencia advertida por Cargo en la verificación actual | `serde_json` | — |
 
 ### Evidencia REA que guía el clon
 Áreas confirmadas en los binarios de Nebulb: importación de frames, apilado
@@ -42,12 +265,14 @@ timeline, histograma y exportación. REA mantiene `fblib.dll` abierto.
 |---|---|---|
 | `Cargo.toml` | — | manifiesto con las dependencias anteriores |
 | `src/main.rs` | ~10.4 KB | GUI/flujo de trabajo; **migrado a eframe 0.37** (`fn logic`+`fn ui`, `Panel`, `CentralPanel::default_margins`) |
-| `src/gpu.rs` | 16.129 B | contexto wgpu, stacking sigma-clip y develop; **ya corregido a wgpu 30** |
-| `src/image.rs` | 1.602 B | E/S de imagen, histograma, conversión a textura; **ya corregido a `egui::ColorImage`** |
-| `src/shaders/stack.wgsl` | 2.090 B | shader compute de sigma-clipping |
+| `src/gpu.rs` | — | contexto wgpu, apilado robusto y develop en RGBA `f32`; **ya corregido a wgpu 30** |
+| `src/image.rs` | — | importación de imagen y RAW, flujo lineal `f32`, histograma y exportación PNG de 16 bits |
+| `src/stacking.rs` | — | alineación por similitud, remuestreo bilineal, validez, suelo manual y composición por máscara de cielo |
+| `src/masks.rs` | — | capas de máscara, pinceles, relleno, refinado, overlays y persistencia de radios |
+| `src/shaders/stack.wgsl` | — | shaders compute de cielo y composición de trazas |
 | `src/shaders/develop.wgsl` | 932 B | shader compute de niveles/gamma |
 
-### Estado de compilación (verificado con `cargo build --release`)
+### Estado de compilación anterior
 - `cargo fetch` completado; **todas las dependencias compilan**.
 - **`cargo build --release` -> cargo exit=0; `Finished release profile`.**
 - **`C:\proyectos\nebula\target\release\nebula.exe` producido (~21,9 MB).**
@@ -64,6 +289,13 @@ timeline, histograma y exportación. REA mantiene `fblib.dll` abierto.
   `entry_point: Some("main")`, sin `occlusion_query_set` en el compute pass,
   `device.poll(PollType::Wait{...})`, `get_mapped_range()` como `Result`) y de
   `image.rs` a `eframe::egui::ColorImage`.
+
+### Validación del apilado actual
+- `cargo fmt --all` completado.
+- `cargo test`: 11 pruebas pasan, incluida la prueba GPU con teselado forzado
+  que verifica readback en varios slots y tesela parcial.
+- `cargo build --release`: compilación optimizada correcta.
+- Única advertencia observada: dependencia `serde_json` sin uso.
 
 ### APIs de eframe/egui 0.37 confirmadas en el registro local (para la migración)
 - `eframe::App`: `fn logic(&mut self, &egui::Context, &mut Frame)` (default) y
@@ -89,349 +321,3 @@ timeline, histograma y exportación. REA mantiene `fblib.dll` abierto.
 
 ### Comando de compilación (autoritativo)
 `cd "C:\proyectos\nebula"; & "$env:USERPROFILE\.cargo\bin\cargo" build --release`
-
----
-
-## Estado de auditoría original — parche condicional (histórico)
-
-> **Estado (28/11/2026): PARCHE CONDICIONAL APLICADO al DLL real.**
-> El usuario lo ejecutó con privilegios elevados: `fblib.dll` SHA256
-> `8DC04EC0B5582F0E03AAECF60AFF06FC3CE67F116CCFFA35C1FFAC1F2C4085BA`
-> (32 bytes de diff vs `bak_pre_fix`). Backup: `fblib.dll.bak_pre_cond`.
-> Nebulb reiniciado con el DLL parcheado: arranca sin crash y el diálogo de
-> apertura de proyecto funciona. **Pendiente:** probar los botones central y
-> derecho de "Revelar" con un proyecto válido (el entorno no tiene ningún
-> `*.nebulb`). Revertir si hace falta: `python patch_condicional.py revert`.
-
-## Alcance y autorización
-- Objetivo: restaurar los botones central/derecho de "Revelar" sin romper la
-  apertura de archivos y **sin tocar los 20 stubs `Licensing_*`** (simulan
-  licencia válida / no trial).
-- Análisis estático con datos verificables. Depuración dinámica pendiente de
-  ejecución (ver sección "Pendiente"). Herramientas locales confirmadas:
-  `C:\Herramientas\xDebug\x64\x64dbg.exe`,
-  `C:\Herramientas\ghidra_12.2_PUBLIC\ghidraRun.bat`,
-  `C:\Program Files\IDA Free 9.3`.
-- Escrituras en `C:\Program Files\Nebulb` requieren UAC/elevación del usuario.
-
-## Convención de direcciones (autoritativa)
-- Imagen base: `0x180000000`.
-- `.text`: `vaddr 0x1000`, `raw offset 0x400`.
-- **`file offset = RVA − 0xC00`**. Todo offset de archivo citado usa esta regla.
-- Desensamblado local reproducible con
-  `C:\Users\Usuario\AppData\Local\Temp\opencode\disasm_robust.py`
-  (Capstone sobre `fblib.dll.bakOr`, `RVA_BASE=0x1000`, `RAW_OFF=0x400`).
-- `caller_summary.txt` **no es confiable**; usar `find_callers.py` como fuente
-  de los callers directos. Para `xrefs.py`, usar `file` y VAs con base imagen.
-
-## Inventario de binarios (SHA256 completo, re-verificado)
-| Archivo | SHA256 | Tamaño | Fecha mod. |
-|---|---|---|---|
-| `nebulb2.exe` | `19FC0A0492E1142E21DA8E66D7E299BFBFE83D877D13C338212FAB0A0BECE9C8` | 7.691.576 | 06/05/2026 |
-| `nebulb2_patched.exe` | `19FC0A0492E1142E21DA8E66D7E299BFBFE83D877D13C338212FAB0A0BECE9C8` (idéntico) | 7.691.576 | 25/10/2026 |
-| `fblib.dll` (activo) | `E356E609894CB918F779F0B789CDC46AEB18674B88B4D564C63A8C23285B5F34` | 9.116.472 | 08/11/2026 (parcheada) |
-| `fblib.dll.bakOr` (original) | `B5D302BFB336CBB38E1AB5C66BBDA7554738499EEF396024A2BC19613AB164EB` | 9.116.472 | 06/05/2026 |
-| `fblib.dll.bak_pre_fix` | `E356E609894CB918F779F0B789CDC46AEB18674B88B4D564C63A8C23285B5F34` (idéntico al activo) | 9.116.472 | 25/11/2026 |
-
-## Diffs confirmados: 22 regiones, todas en `.text`
-### 20 regiones license-related — **CONSERVAR**
-- Funciones `?Licensing_*@fb@@` sustituidas por stubs:
-  `B0 01 C3` (`mov al,1; ret`), `31 C0 C3` (`xor eax,eax; ret`), y un caso
-  especial en RVA `0x25FFF1` (longitud 10):
-  `B8 00 57 86 F4 00 00 00 00 C3`.
-- 19 de ellas están en el rango RVA `0x25E880..0x260072`; la vigésima es
-  RVA `0x261430` (`?Licensing_CheckUpdatesStd@fb@@`, export; file `0x260830`;
-  activo `31 C0 C3`, original `jmp 0x296610`). Tratar como wrapper de licencia
-  preexistente: **no modificar salvo evidencia clara en contrario**.
-
-### 2 regiones no license-related — **causa del fallo, aún activas**
-| RVA | File offset | Original (`bakOr`) | Activo | Efecto |
-|---|---|---|---|---|
-| `0x388990` | `0x387D90` | validación compleja (`44 8B 81 ...`, retorna `al`) | `B0 01 C3` (`mov al,1; ret`) | fuerza éxito de la validación |
-| `0x38A83C` | `0x389C3C` | `75 1D` (`jne 0x38A85B`) | `90 90` (`nop; nop`) | siempre entra en la validación |
-
-- El `call` en RVA `0x38A845` apunta a `0x388990`: confirma la relación.
-- Nota: `proxy.cpp` (17/05/2026) reenvía `FUN_180388990` a
-  `fblib_original.FUN_180388990`, pero **no existe** `fblib_original.dll`;
-  fue un intento abandonado. El DLL activo es un binary patch directo.
-
-## Parche en `nebulb2_patched.exe` (2 regiones, sin efecto funcional)
-- File offsets `0x755D32` (len 3) y `0x755D37` (len 1), dentro de los 0x38 bytes
-  posteriores al final de `.reloc` (relleno, no código ejecutable).
-- Original `2E 00 00` / `00`; parcheado `E9 29 0A` / `90`.
-- `nebulb2.exe` == `nebulb2_patched.exe` (0 bytes de diff). Se documenta por
-  integridad, no es necesario para el fix.
-
-## Semántica del gate `0x38A7E0` (file `0x389BE0`, 0x9C bytes; `bakOr`, autoritativo)
-```
-0x38a7e0: mov qword ptr [rsp+0x10], rbx
-0x38a7e5: mov qword ptr [rsp+0x18], rsi
-0x38a7ea: push rdi
-0x38a7eb: sub rsp, 0x30
-0x38a7ef: mov rsi, rcx
-0x38a7f2: xor bl, bl
-0x38a7f4: mov byte ptr [rsp+0x20], bl
-0x38a7f8: add rcx, 0x678
-0x38a7ff: call qword ptr [rip+0x34b043]   ; lock [rsi+0x678]
-0x38a805: test eax, eax
-0x38a807: je 0x38a814
-0x38a809: mov ecx, 5
-0x38a80e: call qword ptr [rip+0x34b04c]
-0x38a814: cmp dword ptr [rsi+0x6c4], 0x7fffffff
-0x38a81e: jne 0x38a835
-0x38a820: mov dword ptr [rsi+0x6c4], 0x7ffffffe
-0x38a82a: mov ecx, 6
-0x38a82f: call qword ptr [rip+0x34b02b]
-0x38a835: cmp dword ptr [rsi+0xd0], 0
-0x38a83c: jne 0x38a85b                    ; si [rsi+0xD0]!=0, omite validación
-0x38a83e: lea rcx, [rsi+0x1a0]
-0x38a845: call 0x388990                   ; validación
-0x38a84a: movzx ebx, bl
-0x38a84d: mov ecx, 1
-0x38a852: test al, al
-0x38a854: cmovne ebx, ecx
-0x38a857: mov byte ptr [rsp+0x20], bl     ; resultado
-0x38a85b: lea rcx, [rsi+0x678]
-0x38a862: call qword ptr [rip+0x34afd8]   ; unlock
-0x38a868: nop
-0x38a869: movzx eax, bl
-0x38a86c: mov rbx, qword ptr [rsp+0x48]
-0x38a871: mov rsi, qword ptr [rsp+0x50]
-0x38a876: add rsp, 0x30
-0x38a87a: pop rdi
-0x38a87b: ret
-```
-- Tras `push rdi` + `sub rsp,0x30` (0x38 bytes), la dirección de retorno del
-  caller queda en **`[rsp+0x38]`** (= sitio del `call` + 5, porque `E8 rel32`
-  mide 5 bytes). Es el punto de enganche para un parche condicionado por caller.
-- Lock `[rsi+0x678]`; sentinel `[rsi+0x6C4] == 0x7fffffff` → `0x7ffffffe`.
-- Resultado en `[rsp+0x20]` (`0x38A857`); el tail en `0x38A87C` recarga ese
-  valor (ver `gate_full.txt`). Cualquier parche debe preservar lock/unlock,
-  stack y retorno en `al`.
-
-## Semántica de validación `0x388990` (file `0x387D90`; `bakOr`, autoritativo)
-```
-0x388990: mov r8d, dword ptr [rcx+0x148]
-0x388997: xor al, al
-0x388999: cmp r8d, dword ptr [rcx+0x14c]
-0x3889a0: jg 0x388a06
-0x3889a2: mov edx, dword ptr [rcx+0x150]
-0x3889a8: test edx, edx
-0x3889aa: jle 0x3889b1
-0x3889ac: cmp r8d, edx
-0x3889af: jg 0x388a06
-0x3889b1: mov edx, dword ptr [rcx+0x1f0]
-0x3889b7: test edx, edx
-0x3889b9: jne 0x3889d3
-0x3889bb: mov edx, dword ptr [rcx+0x140]
-0x3889c1: test edx, edx
-0x3889c3: je 0x3889ca
-0x3889c5: cmp edx, 1
-0x3889c8: jne 0x388a06
-0x3889ca: cmp dword ptr [rcx+0x144], 0
-0x3889d1: jmp 0x388a02
-0x3889d3: cmp edx, 1
-0x3889d6: jne 0x388a06
-0x3889d8: mov edx, dword ptr [rcx+0x140]
-0x3889de: test edx, edx
-0x3889e0: je 0x3889e7
-0x3889e2: cmp edx, 1
-0x3889e5: jne 0x3889f0
-0x3889e7: cmp dword ptr [rcx+0x144], 0
-0x3889ee: je 0x388a04
-0x3889f0: cmp edx, 2
-0x3889f3: jne 0x388a06
-0x3889f5: mov edx, dword ptr [rcx+0x144]
-0x3889fb: cmp edx, 1
-0x3889fe: je 0x388a04
-0x388a00: test edx, edx
-0x388a02: jne 0x388a06
-0x388a04: mov al, 1
-0x388a06: ret
-```
-- Valida rangos/flags en `[rcx+0x140/144/148/14C/150/1F0]`; `al=1` si OK.
-
-## 19 callers directos del gate `0x38A7E0` (`find_callers.py`, autoritativo)
-`0x273FE9, 0x2756DB, 0x277274, 0x277D86, 0x27D548, 0x27FF2D, 0x280329,
-0x284817, 0x288348, 0x289A36, 0x28B21F, 0x28EF72, 0x2949B3, 0x294C91,
-0x296424, 0x2965C0, 0x29663B, 0x2966CE, 0x29672E`
-
-### Whitelist inicial (conservadora) — **candidatos a bypass**
-| Caller | Evidencia estática |
-|---|---|
-| `0x2949B3` | patrón `419c==6\|7`, `4884`, `14f0c-f` |
-| `0x294C91` | patrón `419c==6\|7`, `4884`, `14f0c-f` |
-| `0x2965C0` | ajusta flags `4198/4199/77d0/77d1`, llama `0x27C5A0` |
-| `0x2966CE` | consulta índice/bool, base `+0x1358`, stride `0x58`, `idx<=6` |
-| `0x29672E` | consulta índice/bool, base `+0x15C0`, stride `0x58`, `idx<=6` |
-
-Evidencia: `caller_2949b3_294c91.txt`, `caller_2965c0_2966ce_29672e.txt`.
-
-### Excluidos por alto riesgo (no tocar sin prueba dinámica)
-`0x296424`, `0x29663B`, `0x27D548`, `0x284817`, `0x288348`, `0x28EF72`,
-`0x2756DB`, `0x277D86`, `0x289A36`, `0x28B21F`.
-- `0x296424`: ruta/string + `4620/4884/419c` (rutas de apertura).
-- `0x27D548`: fail → `0x27E7CB`; `0x280329`: procesamiento/apertura.
-
-### Excluidos por evidencia insuficiente o mixta
-`0x273FE9`, `0x277274`, `0x27FF2D`, `0x280329`.
-
-> Nota: la tabla anterior del documento citaba `0x2965B0` por error; el caller
-> real de la lista autoritativa es **`0x2965C0`**. Quedó corregido.
-> El mapeo exacto caller → botón central/derecho **no está probado**.
-
-## Familia índice/dispatcher (Revelar)
-- `0x296690` (idx 6, `xchg [rip+0x5EB2B0],al`) llama `0x2966B0` (base `0x1358`,
-  stride `0x58`, `idx<=6`).
-- `0x296710` (base `0x15C0`).
-- Dispatcher `0x261430+`: `jmp 0x296610`, `jmp 0x2966B0`, `jmp 0x296710`.
-- Xrefs confirmados (VAs absolutas, `xrefs.py`):
-  - `0x296610` ← `call 0x260E72`, `jmp 0x261458`
-  - `0x2966B0` ← `jmp 0x261477`, `call 0x296699`
-  - `0x296710` ← `jmp 0x261497`
-  - `0x2965B0` ← `call 0x296599`
-  - `0x296690` ← `0x25F541`, `0x25F654`
-- Mapeo índice → botón UI **no probado**.
-
-## Causa raíz e historial
-- Los 2 diffs no-licencia alteran una validación de estado que la aplicación
-  usa para habilitar controles. Forzarla (`al=1` + `jne` a NOP) deja inactivos
-  los botones central/derecho de "Revelar".
-- **Intento 1 (global, regresivo):** restore `0x387D90` (`B0 01 C3` → `44 8B 81`)
-  y `0x389C3C` (`90 90` → `75 1D`) con
-  `C:\Users\Usuario\AppData\Local\Temp\opencode\fix_buttons.py`. Resultado:
-  recuperó "Revelar" pero **rompió la apertura de archivos**. Se revirtió con
-  `revert_fix.py`. **No repetir.**
-
-## Parche condicionado implementado (NO aplicado al DLL real)
-### Diseño
-- No se modifica el gate `0x38A7E0` ni ninguna de sus instrucciones. En su lugar
-  se redirigen **solo 5 call sites** (los de la whitelist) a un **único
-  trampolín** ubicado en un hueco de alineación (`0xCC`) de `.text`.
-- Trampolín en RVA `0x6B0E02` / file `0x6B0202` (24 bytes `CC` disponibles;
-  precedido por `FF E0` y seguido por `66 66 0F 1F ... FF 25`, es relleno de
-  alineación antes de un thunk IAT):
-  ```
-  E8 D9 99 CD FF          call 0x38A7E0        ; valor actual: al = 1
-  83 BE D0 00 00 00 00    cmp dword [rsi+0xD0], 0
-  74 02                   je +2                ; [rsi+0xD0]==0 -> al = 1
-  32 C0                   xor al, al           ; [rsi+0xD0]!=0 -> al = 0 (ruta jne original)
-  C3                      ret
-  ```
-  Longitud 17 bytes. Desensamblado verificado con Capstone.
-  `rsi` se conserva tras el gate (epílogo `mov rsi,[rsp+0x50]`).
-- Justificación: el gate original devuelve 0 si `[rsi+0xD0] != 0` (salta la
-  validación); con el stub `0x388990` = `B0 01 C3`, la ruta de validación
-  devuelve 1. El trampolín reproduce exactamente esa disyuntiva sin restaurar
-  la validación real (que es lo que rompía la apertura globalmente).
-
-### Call sites redirigidos (RVA → file offset, bytes)
-| Caller RVA | File | Original | Parcheado |
-|---|---|---|---|
-| `0x2949B3` | `0x293DB3` | `E8 28 5E 0F 00` | `E8 4A C4 41 00` |
-| `0x294C91` | `0x294091` | `E8 4A 5B 0F 00` | `E8 6C C1 41 00` |
-| `0x2965C0` | `0x2959C0` | `E8 1B 42 0F 00` | `E8 3D A8 41 00` |
-| `0x2966CE` | `0x295ACE` | `E8 0D 41 0F 00` | `E8 2F A7 41 00` |
-| `0x29672E` | `0x295B2E` | `E8 AD 40 0F 00` | `E8 CF A6 41 00` |
-
-Los 5 `E8` originales apuntan a `0x38A7E0` (verificado); los nuevos apuntan a
-`0x6B0E02`. Total: 15 bytes en call sites + 17 en trampolín = **32 bytes**.
-
-### Restricciones cumplidas
-- Intactos: 20 stubs `Licensing_*`, `0x261430`, `0x388990`, `0x38A83C`, el gate
-  completo (lock `[rsi+0x678]`, sentinel `[rsi+0x6C4]`, `[rsp+0x20]`, unlock,
-  retorno en `al`) y los otros 14 callers del gate.
-
-## Evidencia dinámica con x64dbg (28/11/2026)
-- x64dbg 2.3.0 + plugin MCP operativos (`C:\Herramientas\xDebug\x64\x64dbg.exe`).
-- Configuración necesaria: en `C:\Herramientas\xDebug\x64\x64dbg.ini`, sección
-  `[Exceptions]`, `IgnoreRange=00000000-FFFFFFFF:nobreak:log:debuggee`.
-  El valor `first:...` **no** ignora excepciones y deja la app congelada;
-  `nobreak` sí. Se modificó ese fichero (cambio de entorno, no del objetivo).
-- ASLR: la base de `fblib.dll` cambia en cada sesión (observadas
-  `0x7FF8058E0000`, `0x7FF8061D0000`, `0x7FF808100000`). Recalcular
-  `VA = base + RVA` siempre. `x64dbg_address_convert` confirma
-  file `0x389BE0` → RVA `0x38A7E0`.
-- Bytes en vivo confirmados: `0x38A83C` = `90 90`; `0x388990` = `B0 01 C3`.
-- **Apertura de archivo** (Ctrl+O, se cargó `checkmark.png` como proyecto):
-  el gate se ejecutó una vez. Return address `0x...8481C` → RVA `0x28481C`
-  → **call site `0x284817`** (fuera de la whitelist, excluido por alto riesgo).
-  `[obj+0xD0] = 6` (no cero). Esto confirma por qué restaurar `jne` globalmente
-  rompe la apertura: ese caller pasaría a devolver 0. El parche lo deja intacto.
-- **Limitación:** no se pudo ejercitar el botón central/derecho de "Revelar":
-  no existe ningún archivo `*.nebulb` en `C:\` y tanto Ctrl+O como "Abrir imagen"
-  abren el diálogo de *proyecto*; al introducir un PNG aparece el error
-  "No se pudo leer la configuración del proyecto; el proyecto activo no está
-  validado". Hace falta un proyecto válido de Nebulb para esa prueba.
-- La app se dejó abierta bajo x64dbg con el breakpoint de log en el gate
-  (sin hit desde la apertura).
-
-### Verificación post-parche (DLL real ya aplicado)
-- SHA256 del DLL real: `8DC04EC0B5582F0E03AAECF60AFF06FC3CE67F116CCFFA35C1FFAC1F2C4085BA`.
-- Nebulb reiniciado bajo x64dbg con el DLL parcheado: **arranca sin crash**, UI
-  "Revelar" visible y responder=True.
-- El breakpoint del gate saltó durante el arranque:
-  return address RVA `0x6B0E07` (= trampolín `0x6B0E02` + 5) y, un frame más
-  arriba, RVA `0x2966D3` → **caller original `0x2966CE`** (whitelist). Es la
-  primera confirmación dinámica de que un caller de la whitelist pasa por el
-  trampolín.
-- `[obj+0xD0] = 6` en ese caller → el trampolín toma `xor al,al` y devuelve 0,
-  exactamente como el gate original con `jne`. No se alteró la apertura:
-  el diálogo "Cargar proyecto" (Ctrl+O) sigue abriéndose normalmente.
-- Base ASLR de esta sesión: `0x7FF806BE0000` → gate VA `0x7FF806F6A7E0`.
-- Sigue sin poder probarse el efecto visual en los botones central/derecho por
-  falta de proyecto/imagen válida.
-
-## String "Revelar"
-- No encontrado en ningún archivo (UTF-8/16LE/16BE/latin-1/cp1252) ni en `.qm`.
-  La UI probablemente está embebida/comprimida en el ejecutable; no fue necesario
-  localizarla porque el fallo se rastreó hasta los diffs binarios.
-
-## Script de parche
-`C:\Users\Usuario\AppData\Local\Temp\opencode\patch_condicional.py`
-- Comandos: `status`, `apply`, `verify`, `revert`.
-- Precondiciones: SHA256 `E356E609...` (estado sin parche), bytes exactos en los
-  5 call sites y `0xCC` en el hueco. Crea `fblib.dll.bak_pre_cond` antes de
-  escribir. Verifica que las zonas protegidas no cambiaron.
-- Variable `NEBULB_DLL` permite apuntar a una copia para pruebas sin UAC.
-- **Prueba completa en copia local (`test_fblib.dll`): correcta.**
-  `status` → ORIGINAL; `apply` → SHA `8DC04EC0B5582F0E03AAECF60AFF06FC3CE67F116CCFFA35C1FFAC1F2C4085BA`;
-  `verify` → OK (32 bytes de diff, zonas protegidas intactas);
-  `revert` → SHA vuelve a `E356E609...`.
-- El DLL real requirió **ejecutar como Administrador** (el usuario
-  `JASLP-DESKTOP\Usuario` no es admin y la escritura directa devolvía
-  "Acceso denegado"). El usuario lo aplicó y verificó con éxito; quedó
-  `fblib.dll.bak_pre_cond` como respaldo.
-
-## Pendiente
-1. **Prueba funcional pendiente:** con un proyecto `*.nebulb` válido (o la vía
-   correcta de importar imágenes), verificar que los botones central y derecho
-   de "Revelar" responden y que el caller `0x284817` sigue intacto en apertura.
-2. Si el resultado no es el esperado: cerrar Nebulb y ejecutar como admin
-   `python patch_condicional.py revert` (restaura SHA `E356E609...`).
-3. Opcional: afinar la whitelist una vez identificado qué caller de los 5
-   corresponde exactamente a cada botón (solo `0x2966CE` confirmado en vivo).
-
-## Riesgos
-- Restaurar `0x388990` / `0x38A83C` globalmente rompe apertura (**confirmado**).
-- `0x296424` y rutas con `419c/4884/4620`: alto riesgo de apertura.
-- `nebulb2.exe` en ejecución bloquea la sobrescritura del DLL.
-- Escrituras en `C:\Program Files\Nebulb` requieren UAC/elevación del usuario.
-- El trampolín reproduce la semántica `jne` original **bajo el stub vigente**;
-  no se ha podido confirmar en vivo que los botones central/derecho respondan
-  (falta un proyecto válido). Es una hipótesis fundamentada, no un resultado
-  verificado en UI; el revert es trivial si falla.
-
-## Artefactos locales (directorio `C:\Users\Usuario\AppData\Local\Temp\opencode`)
-- Autoritativos: `find_callers.py`, `disasm_robust.py`, `gate_bakOr.txt`,
-  `gate_full.txt`, `validation_bakOr.txt`, `caller_2949b3_294c91.txt`,
-  `caller_2965c0_2966ce_29672e.txt`.
-- Parche condicional: `patch_condicional.py`, `analyze_cave.py`,
-  `analyze_trampoline.py`, `test_fblib.dll` + su backup (prueba local).
-- Referencia/regresión: `fix_buttons.py` (global, no repetir), `revert_fix.py`,
-  `avances.md` (este documento).
-- Capturas: `x64dbg_screen.png`, `x64dbg_screen2.png`, `nebulb_ui.png`,
-  `nebulb_open.png`, `nebulb_loaded.png`, `nebulb_imgdlg.png`,
-  `nebulb_patched_start.png`, `aplicar_real.png`, `nebulb_menu.png`,
-  `nebulb_paste.png`, `nebulb_patched_open.png`.
-- No confiable: `caller_summary.txt`, `real_callers.txt`.

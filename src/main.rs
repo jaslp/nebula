@@ -1,143 +1,610 @@
 //! Nebula - GPU-accelerated astrophotography stacking & develop.
 //!
-//! Workflow (mirrors Nebulb's observed feature areas):
-//!   import frames -> GPU sigma-clipping stack -> develop (levels/gamma)
-//!   -> histogram/display -> export PNG.
+//! Workflow: import frames -> GPU stack -> develop (WB, levels, tone and color)
+//! -> histogram/display -> export PNG.
 
 mod gpu;
 mod image;
+mod masks;
+mod stacking;
+#[allow(dead_code)] // Reference LUT helpers are covered by tests and the grid API.
+mod tone;
+#[allow(dead_code)] // public WB API; some helpers are exercised by tests only
+mod wb;
+mod wb_gains;
 
+use anyhow::Context;
 use eframe::egui;
-use gpu::{Frame, GpuContext};
+use gpu::{Frame, GpuContext, StackTimings};
+use masks::{BrushSettings, BrushTool, MaskKind, MaskLayer};
+use stacking::{GroundMask, StackMode};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+struct PendingStack {
+    receiver: Receiver<anyhow::Result<(Frame, StackTimings)>>,
+    started_at: Instant,
+}
+
+struct PendingDevelop {
+    receiver: Receiver<anyhow::Result<(Frame, Vec<u32>)>>,
+    source_revision: u64,
+}
+
+struct PendingSkyDetection {
+    receiver: Receiver<anyhow::Result<Vec<u8>>>,
+    source_revision: u64,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy)]
+struct DevelopSettings {
+    black: f32,
+    white: f32,
+    gamma: f32,
+    wb_temp: f32,
+    wb_tint: f32,
+    tone: tone::DevelopAdjustments,
+}
+
+const LIVE_PREVIEW_MAX_DIMENSION: u32 = 1024;
 
 struct NebulaApp {
-    gpu: Option<GpuContext>,
+    gpu: Option<Arc<GpuContext>>,
     gpu_error: Option<String>,
-    frames: Vec<Frame>,
+    frames: Arc<Vec<Frame>>,
     frame_paths: Vec<PathBuf>,
     stacked: Option<Frame>,
+    mask_preview_source: Option<Arc<Frame>>,
+    preview_source: Option<Arc<Frame>>,
     developed: Option<Frame>,
+    preview_developed: Option<Frame>,
+    pending_stack: Option<PendingStack>,
+    pending_develop: Option<PendingDevelop>,
+    pending_sky_detection: Option<PendingSkyDetection>,
+    deferred_imports: Vec<PathBuf>,
+    stack_mode: StackMode,
+    freeze_ground: bool,
+    ground_horizon: f32,
+    ground_feather: f32,
     sigma: f32,
     black: f32,
     white: f32,
     gamma: f32,
+    wb_temp: f32,
+    wb_tint: f32,
+    tone: tone::DevelopAdjustments,
     status: String,
     texture: Option<egui::TextureHandle>,
     texture_dirty: bool,
+    develop_due: Option<std::time::Instant>,
+    preview_source_revision: u64,
     histogram: Vec<u32>,
     last_stack_ms: f32,
+    last_stack_timings: Option<StackTimings>,
+    brush_settings: BrushSettings,
+    brush_settings_path: Option<PathBuf>,
+    settings_error: Option<String>,
+    active_mask: MaskKind,
+    brush_tool: BrushTool,
+    sky_mask: MaskLayer,
+    horizon_mask: MaskLayer,
+    mask_overlay_texture: Option<egui::TextureHandle>,
+    mask_overlay_dirty: bool,
+    mask_refinement_sensitivity: f32,
+    mask_refine_due: Option<std::time::Instant>,
+    sky_mask_dirty: bool,
+    show_highlight_clipping: bool,
+    show_shadow_clipping: bool,
+    last_brush_position: Option<(u32, u32)>,
+    horizon_dragging: bool,
 }
 
 impl NebulaApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let _ = cc;
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = egui::Color32::from_rgb(17, 21, 30);
+        visuals.window_fill = egui::Color32::from_rgb(22, 27, 38);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(79, 116, 255);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(35, 42, 57);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(49, 59, 79);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(79, 116, 255);
+        cc.egui_ctx.set_visuals(visuals);
+
         let (gpu, gpu_error) = match GpuContext::new() {
-            Ok(Some(g)) => (Some(g), None),
+            Ok(Some(g)) => (Some(Arc::new(g)), None),
             Ok(None) => (None, Some("No GPU adapter found".to_string())),
             Err(e) => (None, Some(format!("GPU init failed: {e:#}"))),
+        };
+        let (brush_settings_path, brush_settings, settings_error) = match brush_settings_path() {
+            Ok(path) => match BrushSettings::load(&path) {
+                Ok(settings) => (Some(path), settings, None),
+                Err(error) => (
+                    Some(path),
+                    BrushSettings::default(),
+                    Some(format!("{error:#}")),
+                ),
+            },
+            Err(error) => (None, BrushSettings::default(), Some(format!("{error:#}"))),
         };
         Self {
             gpu,
             gpu_error,
-            frames: Vec::new(),
+            frames: Arc::new(Vec::new()),
             frame_paths: Vec::new(),
             stacked: None,
+            mask_preview_source: None,
+            preview_source: None,
             developed: None,
+            preview_developed: None,
+            pending_stack: None,
+            pending_develop: None,
+            pending_sky_detection: None,
+            deferred_imports: Vec::new(),
+            stack_mode: StackMode::Sky,
+            freeze_ground: false,
+            ground_horizon: 0.65,
+            ground_feather: 0.02,
             sigma: 2.5,
             black: 0.0,
             white: 1.0,
             gamma: 1.0,
-            status: "Import frames to begin".to_string(),
+            wb_temp: 0.0,
+            wb_tint: 0.0,
+            tone: tone::DevelopAdjustments::default(),
+            status: "Listo para importar".to_string(),
             texture: None,
             texture_dirty: false,
+            develop_due: None,
+            preview_source_revision: 0,
             histogram: Vec::new(),
             last_stack_ms: 0.0,
+            last_stack_timings: None,
+            brush_settings,
+            brush_settings_path,
+            settings_error,
+            active_mask: MaskKind::Sky,
+            brush_tool: BrushTool::Add,
+            sky_mask: MaskLayer::new([60, 190, 255]),
+            horizon_mask: MaskLayer::new([255, 170, 55]),
+            mask_overlay_texture: None,
+            mask_overlay_dirty: true,
+            mask_refinement_sensitivity: 0.5,
+            mask_refine_due: None,
+            sky_mask_dirty: false,
+            show_highlight_clipping: false,
+            show_shadow_clipping: false,
+            last_brush_position: None,
+            horizon_dragging: false,
         }
     }
 
-    fn import_frames(&mut self) {
+    fn active_mask_mut(&mut self) -> &mut MaskLayer {
+        match self.active_mask {
+            MaskKind::Sky => &mut self.sky_mask,
+            MaskKind::Horizon => &mut self.horizon_mask,
+        }
+    }
+
+    fn ensure_mask_dimensions(&mut self, width: u32, height: u32) -> anyhow::Result<()> {
+        let changed = self.sky_mask.width != width
+            || self.sky_mask.height != height
+            || self.horizon_mask.width != width
+            || self.horizon_mask.height != height;
+        self.sky_mask.ensure_dimensions(width, height)?;
+        self.horizon_mask.ensure_dimensions(width, height)?;
+        if changed {
+            self.mask_overlay_dirty = true;
+        }
+        Ok(())
+    }
+
+    fn save_brush_settings(&mut self) {
+        let Some(path) = self.brush_settings_path.as_ref() else {
+            return;
+        };
+        match self.brush_settings.save(path) {
+            Ok(()) => self.settings_error = None,
+            Err(error) => self.settings_error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn develop_settings(&self) -> DevelopSettings {
+        DevelopSettings {
+            black: self.black,
+            white: self.white,
+            gamma: self.gamma,
+            wb_temp: self.wb_temp,
+            wb_tint: self.wb_tint,
+            tone: self.tone,
+        }
+    }
+
+    fn refine_sky_mask_and_restack(&mut self) {
+        self.mask_refine_due = None;
+        let Some(source) = self
+            .stacked
+            .as_ref()
+            .or_else(|| self.frames.first())
+            .cloned()
+        else {
+            self.status = "Importa imágenes antes de refinar la máscara de cielo".to_string();
+            return;
+        };
+        if let Err(error) = self
+            .sky_mask
+            .refine(&source, self.mask_refinement_sensitivity)
+        {
+            self.status = format!("Error al refinar la máscara de cielo: {error:#}");
+            return;
+        }
+        self.sky_mask_dirty = true;
+        self.mask_overlay_dirty = true;
+        self.stack();
+    }
+
+    fn clear_active_mask(&mut self) {
+        if self.pending_sky_detection.is_some() {
+            self.status =
+                "Espera a que termine la detección antes de editar la máscara".to_string();
+            return;
+        }
+        self.active_mask_mut().clear();
+        self.mask_overlay_dirty = true;
+        self.last_brush_position = None;
+        if self.active_mask == MaskKind::Sky {
+            self.sky_mask_dirty = true;
+            if !self.frames.is_empty() {
+                self.stack();
+            }
+        }
+    }
+
+    fn import_files(&mut self) {
         let paths = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "tif", "tiff", "bmp", "exr", "hdr"])
+            .add_filter("Imagenes y RAW", &image::supported_extensions())
             .pick_files();
-        let Some(paths) = paths else { return };
+        if let Some(paths) = paths {
+            self.import_paths(paths);
+        }
+    }
+
+    fn import_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            self.import_paths(vec![path]);
+        }
+    }
+
+    fn import_paths(&mut self, paths: Vec<PathBuf>) {
+        let paths = match image::collect_supported_files(&paths) {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.status = format!("No se pudo leer la selección: {error:#}");
+                return;
+            }
+        };
+        if paths.is_empty() {
+            self.status = "No se encontraron imágenes compatibles".to_string();
+            return;
+        }
+
         let mut loaded = 0usize;
         let mut errors = Vec::new();
         for p in paths {
+            if self.frame_paths.contains(&p) {
+                continue;
+            }
             match image::load_frame(&p) {
                 Ok(f) => {
-                    self.frames.push(f);
+                    Arc::make_mut(&mut self.frames).push(f);
                     self.frame_paths.push(p);
                     loaded += 1;
                 }
                 Err(e) => errors.push(format!("{:?}: {e:#}", p)),
             }
         }
-        self.status = if errors.is_empty() {
-            format!("Imported {loaded} frame(s)")
+        self.status = if loaded == 0 && errors.is_empty() {
+            "Las imágenes seleccionadas ya están en la sesión".to_string()
+        } else if errors.is_empty() {
+            format!("Se agregaron {loaded} imagen(es)")
         } else {
-            format!("Imported {loaded} frame(s); {} error(s): {}", errors.len(), errors.join("; "))
+            let detail = errors
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            let more = if errors.len() > 3 {
+                format!("; y {} más", errors.len() - 3)
+            } else {
+                String::new()
+            };
+            format!(
+                "Se agregaron {loaded}; {} error(es): {detail}{more}",
+                errors.len()
+            )
         };
-        self.stacked = None;
-        self.developed = None;
-        self.texture_dirty = true;
+        if loaded > 0 {
+            self.stacked = None;
+            self.mask_preview_source = None;
+            self.preview_source = None;
+            self.developed = None;
+            self.preview_developed = None;
+            self.pending_sky_detection = None;
+            self.preview_source_revision = self.preview_source_revision.wrapping_add(1);
+            self.texture_dirty = true;
+            self.develop_due = None;
+            if let Err(error) = self.refresh_preview_source() {
+                self.status = format!("Error al preparar vista previa: {error:#}");
+            }
+        }
+    }
+
+    fn refresh_preview_source(&mut self) -> anyhow::Result<()> {
+        let source = self.stacked.as_ref().or_else(|| self.frames.first());
+        let mask_preview = source
+            .map(|source| {
+                image::frame_to_linear_preview(source, LIVE_PREVIEW_MAX_DIMENSION).map(Arc::new)
+            })
+            .transpose()?;
+        self.preview_source = development_source(self.stacked.as_ref(), &self.frames)
+            .and(mask_preview.as_ref().map(Arc::clone));
+        self.mask_preview_source = mask_preview;
+        Ok(())
+    }
+
+    fn start_sky_detection(&mut self) {
+        if self.pending_stack.is_some()
+            || self.pending_develop.is_some()
+            || self.pending_sky_detection.is_some()
+            || self.mask_refine_due.is_some()
+        {
+            self.status =
+                "Espera a que termine el cálculo actual antes de detectar el cielo".to_string();
+            return;
+        }
+        let Some(preview) = self.mask_preview_source.as_ref().map(Arc::clone) else {
+            self.status = "Importa una imagen antes de detectar el cielo".to_string();
+            return;
+        };
+        let Some(source) = self.stacked.as_ref().or_else(|| self.frames.first()) else {
+            self.status = "Importa una imagen antes de detectar el cielo".to_string();
+            return;
+        };
+        let (width, height) = (source.width, source.height);
+        if let Err(error) = self.sky_mask.ensure_dimensions(width, height) {
+            self.status = format!("Dimensiones de máscara no válidas: {error:#}");
+            return;
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        let source_revision = self.preview_source_revision;
+        let worker = std::thread::Builder::new()
+            .name("nebula-sky-detection".to_string())
+            .spawn(move || {
+                let result = masks::detect_sky_mask(&preview, width, height)
+                    .context("no se pudo detectar el contorno del cielo");
+                let _ = sender.send(result);
+            });
+        match worker {
+            Ok(_) => {
+                self.pending_sky_detection = Some(PendingSkyDetection {
+                    receiver,
+                    source_revision,
+                    width,
+                    height,
+                });
+                self.status = "Detectando automáticamente el cielo…".to_string();
+            }
+            Err(error) => {
+                self.status = format!("No se pudo iniciar la detección del cielo: {error}");
+            }
+        }
+    }
+
+    fn schedule_develop(&mut self) {
+        if self.preview_source.is_some() {
+            self.developed = None;
+            self.texture_dirty = true;
+            if self.develop_due.is_none() {
+                self.develop_due = Some(Instant::now() + Duration::from_millis(32));
+            }
+        }
     }
 
     fn clear_frames(&mut self) {
-        self.frames.clear();
+        self.frames = Arc::new(Vec::new());
         self.frame_paths.clear();
         self.stacked = None;
+        self.mask_preview_source = None;
+        self.preview_source = None;
         self.developed = None;
+        self.preview_developed = None;
+        self.preview_source_revision = self.preview_source_revision.wrapping_add(1);
+        self.pending_sky_detection = None;
         self.texture_dirty = true;
+        self.mask_overlay_dirty = true;
+        self.develop_due = None;
+        self.mask_refine_due = None;
+        self.sky_mask.clear();
+        self.horizon_mask.clear();
+        self.sky_mask_dirty = false;
         self.histogram.clear();
-        self.status = "Cleared".to_string();
+        self.status = "Sesión vaciada".to_string();
     }
 
     fn stack(&mut self) {
-        let Some(gpu) = self.gpu.as_ref() else {
-            self.status = "No GPU available".to_string();
-            return;
-        };
-        if self.frames.is_empty() {
-            self.status = "Import frames first".to_string();
+        if self.pending_sky_detection.is_some() {
+            self.status =
+                "Espera a que termine la detección del cielo antes de procesar".to_string();
             return;
         }
-        let t0 = std::time::Instant::now();
-        match gpu.stack_sigma_clip(&self.frames, self.sigma) {
-            Ok(f) => {
-                self.last_stack_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                self.stacked = Some(f);
-                self.developed = None;
-                self.texture_dirty = true;
-                self.status = format!("Stacked {} frame(s) in {:.0} ms", self.frames.len(), self.last_stack_ms);
+        if self.pending_stack.is_some() {
+            return;
+        }
+        if self.pending_develop.is_some() {
+            self.status = "Espera a que termine la vista previa antes de apilar".to_string();
+            return;
+        }
+        if self.frames.is_empty() {
+            self.status = "Importa imágenes primero".to_string();
+            return;
+        }
+        if let Err(error) = self.ensure_mask_dimensions(self.frames[0].width, self.frames[0].height)
+        {
+            self.status = format!("Dimensiones de máscara no válidas: {error:#}");
+            return;
+        }
+        let Some(gpu) = self.gpu.as_ref() else {
+            self.status = "No hay una GPU disponible".to_string();
+            return;
+        };
+        let gpu = Arc::clone(gpu);
+        let frames = Arc::clone(&self.frames);
+        let frame_count = frames.len();
+        let sigma = self.sigma;
+        let mode = self.stack_mode;
+        let ground_mask = self.freeze_ground.then_some(GroundMask {
+            horizon: self.ground_horizon,
+            feather: self.ground_feather,
+        });
+        let sky_mask = self
+            .sky_mask
+            .pixels
+            .iter()
+            .any(|value| *value > 0)
+            .then(|| self.sky_mask.pixels.clone());
+        let (sender, receiver) = mpsc::channel();
+        let started_at = Instant::now();
+        let worker = std::thread::Builder::new()
+            .name("nebula-stack".to_string())
+            .spawn(move || {
+                let result = gpu.stack(&frames, sigma, mode, ground_mask).and_then(
+                    |(mut frame, timings)| {
+                        if let Some(mask) = sky_mask {
+                            stacking::apply_sky_mask(&mut frame, &frames[0], &mask)?;
+                        }
+                        Ok((frame, timings))
+                    },
+                );
+                let _ = sender.send(result);
+            });
+        match worker {
+            Ok(_) => {
+                self.develop_due = None;
+                self.preview_source_revision = self.preview_source_revision.wrapping_add(1);
+                self.mask_refine_due = None;
+                self.pending_stack = Some(PendingStack {
+                    receiver,
+                    started_at,
+                });
+                self.status = format!("Apilando {frame_count} imágenes…");
             }
-            Err(e) => self.status = format!("Stack failed: {e:#}"),
+            Err(error) => {
+                self.status = format!("No se pudo iniciar el apilado: {error}");
+            }
+        }
+    }
+
+    fn finish_stack(&mut self, result: anyhow::Result<(Frame, StackTimings)>, elapsed_ms: f32) {
+        match result {
+            Ok((f, timings)) => {
+                self.last_stack_ms = elapsed_ms;
+                self.last_stack_timings = Some(timings);
+                self.stacked = Some(f);
+                self.preview_source = None;
+                self.developed = None;
+                self.preview_developed = None;
+                self.texture_dirty = true;
+                self.mask_overlay_dirty = true;
+                self.sky_mask_dirty = false;
+                if let Err(error) = self.refresh_preview_source() {
+                    self.status = format!("Error al preparar vista previa: {error:#}");
+                    return;
+                }
+                self.schedule_develop();
+                let operation = match self.stack_mode {
+                    StackMode::Sky => "Alineadas y apiladas",
+                    StackMode::Trails => "Compuestas para trazas",
+                };
+                self.status = format!(
+                    "{operation} {} imágenes en {:.0} ms",
+                    self.frames.len(),
+                    self.last_stack_ms
+                );
+            }
+            Err(error) => self.status = format!("Error al apilar: {error:#}"),
         }
     }
 
     fn develop(&mut self) {
+        self.develop_due = None;
+        if self.pending_develop.is_some() {
+            self.status =
+                "Espera a que termine la vista previa antes del revelado completo".to_string();
+            return;
+        }
         let Some(gpu) = self.gpu.as_ref() else {
-            self.status = "No GPU available".to_string();
+            self.status = "No hay una GPU disponible".to_string();
             return;
         };
-        let Some(stacked) = self.stacked.clone() else {
-            self.status = "Stack first".to_string();
+        let Some(source) = development_source(self.stacked.as_ref(), &self.frames) else {
+            self.status = "Importa una imagen o apila varias antes de revelar".to_string();
             return;
         };
-        match gpu.develop(&stacked, self.black, self.white, self.gamma) {
+        match develop_frame(gpu, source, self.develop_settings()) {
             Ok(f) => {
                 self.histogram = image::luminance_histogram(&f, 256);
                 self.developed = Some(f);
+                self.preview_developed = None;
                 self.texture_dirty = true;
-                self.status = "Developed".to_string();
+                self.mask_overlay_dirty = true;
+                self.status = "Revelado completo listo para exportar".to_string();
             }
-            Err(e) => self.status = format!("Develop failed: {e:#}"),
+            Err(e) => self.status = format!("Error al revelar: {e:#}"),
+        }
+    }
+
+    fn start_preview_develop(&mut self) {
+        self.develop_due = None;
+        let Some(gpu) = self.gpu.as_ref().map(Arc::clone) else {
+            self.status = "No hay una GPU disponible".to_string();
+            return;
+        };
+        let Some(source) = self.preview_source.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        let source_revision = self.preview_source_revision;
+        let settings = self.develop_settings();
+        let worker = std::thread::Builder::new()
+            .name("nebula-preview-develop".to_string())
+            .spawn(move || {
+                let result = develop_preview_frame(&gpu, &source, settings).map(|frame| {
+                    let histogram = image::luminance_histogram(&frame, 256);
+                    (frame, histogram)
+                });
+                let _ = sender.send(result);
+            });
+        match worker {
+            Ok(_) => {
+                self.pending_develop = Some(PendingDevelop {
+                    receiver,
+                    source_revision,
+                });
+            }
+            Err(error) => {
+                self.status = format!("No se pudo iniciar la vista previa: {error}");
+            }
         }
     }
 
     fn export(&mut self) {
         let Some(frame) = self.developed.clone() else {
-            self.status = "Develop first".to_string();
+            self.status = "Prepara la resolución completa antes de exportar".to_string();
             return;
         };
         let Some(path) = rfd::FileDialog::new()
@@ -155,72 +622,564 @@ impl NebulaApp {
 }
 
 impl eframe::App for NebulaApp {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {}
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dropped_paths = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect::<Vec<_>>()
+        });
+        if !dropped_paths.is_empty() {
+            if self.pending_stack.is_some() {
+                self.deferred_imports.extend(dropped_paths);
+            } else {
+                self.import_paths(dropped_paths);
+            }
+        }
+        if let Some(pending) = self.pending_stack.take() {
+            match pending.receiver.try_recv() {
+                Ok(result) => {
+                    self.finish_stack(result, pending.started_at.elapsed().as_secs_f32() * 1000.0)
+                }
+                Err(TryRecvError::Empty) => {
+                    self.pending_stack = Some(pending);
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.status =
+                        "El proceso de apilado terminó sin devolver un resultado".to_string();
+                }
+            }
+        }
+        if self.pending_stack.is_none() && !self.deferred_imports.is_empty() {
+            let deferred_imports = std::mem::take(&mut self.deferred_imports);
+            self.import_paths(deferred_imports);
+        }
+        if let Some(pending) = self.pending_sky_detection.take() {
+            match pending.receiver.try_recv() {
+                Ok(result) => {
+                    if pending.source_revision == self.preview_source_revision {
+                        match result {
+                            Ok(pixels) => {
+                                let update = self
+                                    .sky_mask
+                                    .ensure_dimensions(pending.width, pending.height)
+                                    .and_then(|()| self.sky_mask.replace_selection(&pixels));
+                                match update {
+                                    Ok(()) => {
+                                        self.active_mask = MaskKind::Sky;
+                                        self.sky_mask_dirty = true;
+                                        self.mask_overlay_dirty = true;
+                                        self.status = "Cielo detectado. Corrige con los pinceles Añadir y Borrar."
+                                            .to_string();
+                                    }
+                                    Err(error) => {
+                                        self.status = format!(
+                                            "No se pudo aplicar la máscara automática: {error:#}"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                self.status = format!("Error al detectar el cielo: {error:#}");
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.pending_sky_detection = Some(pending);
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    if pending.source_revision == self.preview_source_revision {
+                        self.status =
+                            "La detección del cielo terminó sin devolver un resultado".to_string();
+                    }
+                }
+            }
+        }
+        if let Some(pending) = self.pending_develop.take() {
+            match pending.receiver.try_recv() {
+                Ok(result) => {
+                    if pending.source_revision == self.preview_source_revision {
+                        match result {
+                            Ok((frame, histogram)) => {
+                                self.preview_developed = Some(frame);
+                                self.histogram = histogram;
+                                self.texture_dirty = true;
+                                self.mask_overlay_dirty = true;
+                            }
+                            Err(error) => {
+                                self.status =
+                                    format!("Error al actualizar vista previa: {error:#}");
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.pending_develop = Some(pending);
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    if pending.source_revision == self.preview_source_revision {
+                        self.status =
+                            "El revelado de vista previa terminó sin devolver un resultado"
+                                .to_string();
+                    }
+                }
+            }
+        }
+        if self.pending_stack.is_none()
+            && self.pending_develop.is_none()
+            && self.pending_sky_detection.is_none()
+            && self
+                .develop_due
+                .is_some_and(|due| std::time::Instant::now() >= due)
+        {
+            self.start_preview_develop();
+        }
+        if self.pending_stack.is_none()
+            && self.pending_develop.is_none()
+            && self.pending_sky_detection.is_none()
+            && self
+                .mask_refine_due
+                .is_some_and(|due| std::time::Instant::now() >= due)
+        {
+            self.refine_sky_mask_and_restack();
+        }
+    }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.pending_stack.is_some() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.35);
+                    ui.add(egui::Spinner::new().size(32.0));
+                    ui.heading("Apilando imágenes");
+                    ui.label(&self.status);
+                    ui.label("La vista se actualizará al terminar el cálculo.");
+                });
+            });
+            return;
+        }
+
         let ctx = ui.ctx().clone();
 
-        // Left controls panel
         egui::Panel::left("controls")
-            .default_size(280.0)
+            .default_size(300.0)
             .resizable(true)
             .show(ui, |ui| {
-                ui.heading("Nebula");
-                ui.label("GPU astrophotography stack");
-                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("controls-scroll")
+                    .show(ui, |ui| {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("NEBULA")
+                                .size(22.0)
+                                .strong()
+                                .color(egui::Color32::from_rgb(139, 165, 255)),
+                        );
+                        ui.label(egui::RichText::new("Astrofotografía · flujo RAW").weak());
+                        ui.separator();
 
-                if let Some(g) = &self.gpu {
-                    ui.label(format!("GPU: {}", g.adapter_info));
-                } else if let Some(e) = &self.gpu_error {
-                    ui.colored_label(egui::Color32::from_rgb(255, 120, 120), e);
-                }
+                        if let Some(g) = &self.gpu {
+                            ui.label(format!("GPU lista · {}", g.adapter_info));
+                        } else if let Some(e) = &self.gpu_error {
+                            ui.colored_label(egui::Color32::from_rgb(255, 120, 120), e);
+                        }
 
-                ui.separator();
-                ui.label(format!("Frames: {}", self.frames.len()));
-                ui.horizontal(|ui| {
-                    if ui.button("Import").clicked() {
-                        self.import_frames();
-                    }
-                    if ui.button("Clear").clicked() {
-                        self.clear_frames();
-                    }
-                });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("IMÁGENES").strong());
+                            ui.label(
+                                egui::RichText::new(format!("{}", self.frames.len()))
+                                    .color(egui::Color32::from_rgb(160, 177, 220)),
+                            );
+                        });
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 40.0],
+                                egui::Button::new(
+                                    egui::RichText::new("＋  Añadir imágenes").strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(79, 116, 255)),
+                            )
+                            .clicked()
+                        {
+                            self.import_files();
+                        }
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 36.0],
+                                egui::Button::new("▤  Importar carpeta"),
+                            )
+                            .clicked()
+                        {
+                            self.import_folder();
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "RAW, JPG, PNG, TIFF y más · también puedes arrastrar archivos",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        egui::ScrollArea::vertical()
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                for path in &self.frame_paths {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            path.file_name().unwrap_or_default().to_string_lossy(),
+                                        )
+                                        .small()
+                                        .color(egui::Color32::from_rgb(190, 199, 218)),
+                                    );
+                                }
+                            });
+                        if !self.frames.is_empty() && ui.button("Vaciar sesión").clicked() {
+                            self.clear_frames();
+                        }
 
-                ui.separator();
-                ui.label("Stacking (sigma-clip)");
-                ui.add(egui::Slider::new(&mut self.sigma, 0.5..=5.0).text("sigma").step_by(0.1));
-                if ui.button("Stack (GPU)").clicked() {
-                    self.stack();
-                }
-                if self.last_stack_ms > 0.0 {
-                    ui.label(format!("Last stack: {:.0} ms", self.last_stack_ms));
-                }
+                        ui.separator();
+                        ui.label(egui::RichText::new("APILADO").strong());
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.stack_mode, StackMode::Sky, "Cielo");
+                            ui.selectable_value(&mut self.stack_mode, StackMode::Trails, "Trazas");
+                        });
+                        ui.label(
+                    egui::RichText::new(match self.stack_mode {
+                        StackMode::Sky => {
+                            "Registra rotación, escala y traslación; rechazo robusto con ≥6 tomas."
+                        }
+                        StackMode::Trails => "Combina sin alinear mediante máximo por canal.",
+                    })
+                    .small()
+                    .weak(),
+                );
+                        ui.add(
+                            egui::Slider::new(&mut self.sigma, 0.5..=5.0)
+                                .text("Sigma")
+                                .step_by(0.1),
+                        );
+                        ui.checkbox(
+                            &mut self.freeze_ground,
+                            "Congelar suelo desde la primera toma",
+                        );
+                        if self.freeze_ground {
+                            ui.add(
+                                egui::Slider::new(&mut self.ground_horizon, 0.1..=0.95)
+                                    .text("Línea de horizonte")
+                                    .step_by(0.01),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.ground_feather, 0.0..=0.1)
+                                    .text("Suavizado")
+                                    .step_by(0.005),
+                            );
+                            ui.label(
+                        egui::RichText::new(
+                            "Máscara horizontal manual; ajusta la línea sobre la vista previa.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                        }
+                        if ui
+                            .add_enabled(
+                                self.pending_develop.is_none(),
+                                egui::Button::new("Procesar en GPU"),
+                            )
+                            .clicked()
+                        {
+                            self.stack();
+                        }
+                        ui.label(
+                            egui::RichText::new(&self.status)
+                                .small()
+                                .color(egui::Color32::from_rgb(177, 190, 218)),
+                        );
+                        if self.last_stack_ms > 0.0 {
+                            ui.label(format!("Último apilado · {:.0} ms", self.last_stack_ms));
+                        }
+                        if let Some(timings) = self.last_stack_timings {
+                            ui.label(
+                        egui::RichText::new(format!(
+                            "Registro {:.0} ms · CPU/cola {:.0} ms · espera GPU/lectura {:.0} ms",
+                            timings.alignment_ms,
+                            timings.cpu_pack_queue_ms,
+                            timings.gpu_wait_readback_ms,
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                        }
 
-                ui.separator();
-                ui.label("Develop");
-                ui.add(egui::Slider::new(&mut self.black, 0.0..=0.5).text("black").step_by(0.01));
-                ui.add(egui::Slider::new(&mut self.white, 0.5..=1.0).text("white").step_by(0.01));
-                ui.add(egui::Slider::new(&mut self.gamma, 0.2..=3.0).text("gamma").step_by(0.05));
-                if ui.button("Develop (GPU)").clicked() {
-                    self.develop();
-                }
+                        ui.separator();
+                        ui.label(egui::RichText::new("MÁSCARAS").strong());
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.active_mask, MaskKind::Sky, "Cielo");
+                            ui.selectable_value(
+                                &mut self.active_mask,
+                                MaskKind::Horizon,
+                                "Sobre horizonte",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.brush_tool, BrushTool::Add, "Añadir");
+                            ui.selectable_value(&mut self.brush_tool, BrushTool::Erase, "Borrar");
+                        });
+                        let can_detect_sky = self.mask_preview_source.is_some()
+                            && self.pending_sky_detection.is_none()
+                            && self.pending_stack.is_none()
+                            && self.pending_develop.is_none()
+                            && self.mask_refine_due.is_none();
+                        if ui
+                            .add_enabled(
+                                can_detect_sky,
+                                egui::Button::new("✨ Varita mágica · detectar cielo"),
+                            )
+                            .clicked()
+                        {
+                            self.start_sky_detection();
+                        }
+                        ui.label(
+                            egui::RichText::new(if self.pending_sky_detection.is_some() {
+                                "Analizando la línea del horizonte en segundo plano…"
+                            } else {
+                                "Después puedes corregir la selección con Añadir o Borrar."
+                            })
+                            .small()
+                            .weak(),
+                        );
+                        let mut brush_settings_changed = false;
+                        let radius_slider = |ui: &mut egui::Ui, value: &mut u32, label: &str| {
+                            let response = ui.add(egui::Slider::new(value, 1..=2048).text(label));
+                            response.drag_stopped() || (response.changed() && !response.dragged())
+                        };
+                        brush_settings_changed |=
+                            radius_slider(ui, &mut self.brush_settings.add_radius, "Radio añadir");
+                        brush_settings_changed |= radius_slider(
+                            ui,
+                            &mut self.brush_settings.erase_radius,
+                            "Radio borrar",
+                        );
+                        if brush_settings_changed {
+                            self.save_brush_settings();
+                        }
+                        let mut mask_style_changed =
+                            mask_layer_controls(ui, "Máscara de cielo", &mut self.sky_mask);
+                        mask_style_changed |= mask_layer_controls(
+                            ui,
+                            "Máscara sobre horizonte",
+                            &mut self.horizon_mask,
+                        );
+                        if mask_style_changed {
+                            self.mask_overlay_dirty = true;
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Limpiar cielo").clicked() {
+                                self.active_mask = MaskKind::Sky;
+                                self.clear_active_mask();
+                            }
+                            if ui.button("Limpiar horizonte").clicked() {
+                                self.active_mask = MaskKind::Horizon;
+                                self.clear_active_mask();
+                            }
+                        });
+                        let refinement = ui.add(
+                            egui::Slider::new(&mut self.mask_refinement_sensitivity, 0.0..=1.0)
+                                .text("Sensibilidad refinar cielo")
+                                .step_by(0.01),
+                        );
+                        if (refinement.drag_stopped()
+                            || (refinement.changed() && !refinement.dragged()))
+                            && !self.frames.is_empty()
+                        {
+                            self.sky_mask_dirty = true;
+                            self.mask_refine_due = Some(
+                                std::time::Instant::now() + std::time::Duration::from_millis(250),
+                            );
+                        }
+                        ui.label(if self.mask_refine_due.is_some() {
+                            "Refinado pendiente; se recalculará el apilado"
+                        } else if self.sky_mask_dirty {
+                            "Máscara de cielo modificada"
+                        } else {
+                            "Máscara de cielo sincronizada"
+                        });
+                        let clipping_changed = ui
+                            .checkbox(&mut self.show_highlight_clipping, "Ver recorte de luces")
+                            .changed()
+                            | ui.checkbox(&mut self.show_shadow_clipping, "Ver recorte de sombras")
+                                .changed();
+                        if clipping_changed {
+                            self.mask_overlay_dirty = true;
+                        }
+                        if let Some(error) = &self.settings_error {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 120, 120),
+                                format!("No se guardaron los radios: {error}"),
+                            );
+                        }
 
-                ui.separator();
-                if ui.button("Export PNG").clicked() {
-                    self.export();
-                }
-
-                ui.separator();
-                ui.label(egui::RichText::new(&self.status).small().color(egui::Color32::from_rgb(200, 200, 200)));
+                        ui.add_space(8.0);
+                    });
             });
 
-        // Bottom histogram panel
+        egui::Panel::right("reveal")
+            .default_size(320.0)
+            .resizable(true)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("reveal-scroll")
+                    .show(ui, |ui| {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("REVELADO").strong());
+                        let mut reveal_changed = false;
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.wb_temp, -100.0..=100.0)
+                                    .text("Temperatura")
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.wb_tint, -100.0..=100.0)
+                                    .text("Matiz")
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        ui.label(
+                            egui::RichText::new(
+                                "Balance de blancos relativo al WB incluido en el RAW.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.tone.exposure_ev, -5.0..=5.0)
+                                    .text("Exposición (EV)")
+                                    .step_by(0.1),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.tone.whites, -100.0..=100.0)
+                                    .text("Blancos")
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.tone.highlights, -100.0..=100.0)
+                                    .text("Altas luces")
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.tone.blacks, -100.0..=100.0)
+                                    .text("Negros")
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.tone.shadows, -100.0..=100.0)
+                                    .text("Sombras")
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.tone.contrast, -100.0..=100.0)
+                                    .text("Contraste")
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.tone.intensity, -100.0..=100.0)
+                                    .text("Intensidad")
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.tone.saturation, -100.0..=100.0)
+                                    .text("Saturación")
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.black, 0.0..=0.5)
+                                    .text("Punto negro")
+                                    .step_by(0.01),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.white, 0.5..=1.0)
+                                    .text("Punto blanco")
+                                    .step_by(0.01),
+                            )
+                            .changed();
+                        reveal_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.gamma, 0.2..=3.0)
+                                    .text("Gamma")
+                                    .step_by(0.05),
+                            )
+                            .changed();
+                        if reveal_changed && self.preview_source.is_some() {
+                            self.schedule_develop();
+                        }
+                        if self.pending_develop.is_some() || self.develop_due.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Actualizando vista previa…");
+                            });
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                self.preview_source.is_some()
+                                    && self.pending_develop.is_none()
+                                    && self.pending_sky_detection.is_none(),
+                                egui::Button::new("Preparar resolución completa"),
+                            )
+                            .on_hover_text(
+                                "Renderiza todos los píxeles para exportar. Los deslizadores actualizan una vista previa reducida.",
+                            )
+                            .clicked()
+                        {
+                            self.develop();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.developed.is_some(),
+                                egui::Button::new("Exportar PNG · 16 bits"),
+                            )
+                            .clicked()
+                        {
+                            self.export();
+                        }
+                        ui.add_space(8.0);
+                    });
+            });
+
         egui::Panel::bottom("histogram")
             .default_size(120.0)
             .show(ui, |ui| {
-                ui.label("Histogram (luminance)");
+                ui.label(egui::RichText::new("HISTOGRAMA · LUMINANCIA").strong());
                 if self.histogram.is_empty() {
-                    ui.label("-");
+                    ui.label("Revela una imagen o apila varias para ver el histograma.");
                     return;
                 }
                 let max = self.histogram.iter().copied().max().unwrap_or(1) as f32;
@@ -233,23 +1192,68 @@ impl eframe::App for NebulaApp {
                     let x = rect.left() + i as f32 * bar_w;
                     let y = rect.bottom() - h;
                     painter.rect_filled(
-                        egui::Rect::from_min_max(egui::pos2(x, y), egui::pos2(x + bar_w - 1.0, rect.bottom())),
+                        egui::Rect::from_min_max(
+                            egui::pos2(x, y),
+                            egui::pos2(x + bar_w - 1.0, rect.bottom()),
+                        ),
                         0.0,
-                        egui::Color32::from_rgb(120, 160, 220),
+                        egui::Color32::from_rgb(106, 139, 255),
                     );
                 }
             });
 
-        // Center: image
         egui::CentralPanel::default_margins().show(ui, |ui| {
-            ui.heading("Result");
-            let frame = self.developed.as_ref().or(self.stacked.as_ref());
-            if let Some(f) = frame {
+            ui.heading("Vista previa");
+            let preview_dimensions = self
+                .stacked
+                .as_ref()
+                .or_else(|| self.frames.first())
+                .map(|frame| (frame.width, frame.height));
+            if let Some((width, height)) = preview_dimensions
+                && let Err(error) = self.ensure_mask_dimensions(width, height)
+            {
+                self.status = format!("Error al preparar máscaras: {error:#}");
+            }
+            let source_frame = self.stacked.as_ref().or_else(|| self.frames.first());
+            let display_frame = self
+                .developed
+                .as_ref()
+                .or(self.preview_developed.as_ref())
+                .or(source_frame);
+            if let (Some(f), Some(source)) = (display_frame, source_frame) {
+                let preview_limit = self
+                    .gpu
+                    .as_ref()
+                    .map(|gpu| gpu.device.limits().max_texture_dimension_2d.min(4096))
+                    .unwrap_or(4096);
                 if self.texture_dirty || self.texture.is_none() {
-                    let color_image = image::frame_to_egui(f);
+                    let color_image = image::frame_to_egui_preview(f, preview_limit);
                     let texture = ui.ctx().load_texture("result", color_image, egui::TextureOptions::default());
                     self.texture = Some(texture);
                     self.texture_dirty = false;
+                }
+                if self.mask_overlay_dirty || self.mask_overlay_texture.is_none() {
+                    let overlay = masks::overlay_image_preview(
+                        f,
+                        &self.sky_mask,
+                        &self.horizon_mask,
+                        self.show_highlight_clipping,
+                        self.show_shadow_clipping,
+                        preview_limit,
+                    );
+                    match overlay {
+                        Ok(overlay) => {
+                            self.mask_overlay_texture = Some(ui.ctx().load_texture(
+                                "mask-overlay",
+                                overlay,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                            self.mask_overlay_dirty = false;
+                        }
+                        Err(error) => {
+                            self.status = format!("Error al actualizar máscaras: {error:#}");
+                        }
+                    }
                 }
                 if let Some(tex) = &self.texture {
                     let size = egui::vec2(ui.available_width(), ui.available_height());
@@ -260,17 +1264,244 @@ impl eframe::App for NebulaApp {
                     } else {
                         display.y = display.x / aspect;
                     }
-                    ui.add(egui::Image::new(tex).fit_to_exact_size(display));
+                    let response = ui.add(egui::Image::new(tex).fit_to_exact_size(display));
+                    if let Some(mask_texture) = &self.mask_overlay_texture {
+                        ui.put(
+                            response.rect,
+                            egui::Image::new(mask_texture).fit_to_exact_size(display),
+                        );
+                    }
+                    let mask_response = ui.interact(
+                        response.rect,
+                        ui.scope_id().with("mask-editor"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if self.pending_sky_detection.is_none() {
+                        let pointer_result = process_mask_pointer(
+                            &mask_response,
+                            source,
+                            self.active_mask,
+                            self.brush_tool,
+                            self.brush_settings,
+                            &mut self.sky_mask,
+                            &mut self.horizon_mask,
+                            &mut self.sky_mask_dirty,
+                            &mut self.mask_overlay_dirty,
+                            &mut self.last_brush_position,
+                            self.freeze_ground,
+                            &mut self.ground_horizon,
+                            &mut self.horizon_dragging,
+                        );
+                        if let Err(error) = pointer_result {
+                            self.status = format!("Error al editar máscara: {error:#}");
+                        }
+                    }
+                    if self.freeze_ground {
+                        let y = response.rect.top() + response.rect.height() * self.ground_horizon;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(response.rect.left(), y),
+                                egui::pos2(response.rect.right(), y),
+                            ],
+                            egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 190, 80)),
+                        );
+                    }
                 }
             } else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("No image yet - import frames, stack, then develop.");
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("Empieza con tus fotografías")
+                                .size(24.0)
+                                .strong()
+                                .color(egui::Color32::from_rgb(224, 231, 248)),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Selecciona varios archivos, importa una carpeta o arrástralos aquí.",
+                            )
+                            .color(egui::Color32::from_rgb(151, 164, 190)),
+                        );
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new("SONY · NIKON · CANON · OLYMPUS · FUJIFILM · DNG")
+                                .small()
+                                .color(egui::Color32::from_rgb(126, 145, 190)),
+                        );
+                    });
                 });
             }
         });
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
+}
+
+fn develop_frame(
+    gpu: &GpuContext,
+    source: &Frame,
+    settings: DevelopSettings,
+) -> anyhow::Result<Frame> {
+    let mut frame = develop_base(gpu, source, settings)?;
+    tone::apply_develop_adjustments(&mut frame, settings.tone);
+    Ok(frame)
+}
+
+fn develop_preview_frame(
+    gpu: &GpuContext,
+    source: &Frame,
+    settings: DevelopSettings,
+) -> anyhow::Result<Frame> {
+    let mut frame = develop_base(gpu, source, settings)?;
+    tone::apply_develop_preview_adjustments(&mut frame, settings.tone);
+    Ok(frame)
+}
+
+fn develop_base(
+    gpu: &GpuContext,
+    source: &Frame,
+    settings: DevelopSettings,
+) -> anyhow::Result<Frame> {
+    let gains = wb_gains::wb_gains(
+        &wb_gains::SRGB_D65_MATRIX,
+        settings.wb_temp as f64,
+        settings.wb_tint as f64,
+        0.0,
+        0.0,
+    )
+    .map(|g| [g[0], g[1], g[2]])
+    .unwrap_or([1.0, 1.0, 1.0]);
+    gpu.develop(
+        source,
+        settings.black,
+        settings.white,
+        settings.gamma,
+        gains,
+    )
+}
+
+fn brush_settings_path() -> anyhow::Result<PathBuf> {
+    let root = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .context("APPDATA and LOCALAPPDATA are not set")?;
+    Ok(PathBuf::from(root)
+        .join("Nebula")
+        .join("brush-settings.ini"))
+}
+
+fn mask_layer_controls(ui: &mut egui::Ui, label: &str, layer: &mut MaskLayer) -> bool {
+    ui.label(egui::RichText::new(label).small().strong());
+    let visible_changed = ui.checkbox(&mut layer.visible, "Visible").changed();
+    let color_changed = ui.color_edit_button_srgb(&mut layer.color).changed();
+    let opacity_changed = ui
+        .add(egui::Slider::new(&mut layer.opacity, 0.0..=1.0).text("Opacidad"))
+        .changed();
+    visible_changed | color_changed | opacity_changed
+}
+
+fn image_point(rect: egui::Rect, position: egui::Pos2, frame: &Frame) -> Option<(u32, u32)> {
+    if !rect.contains(position) || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let x = ((position.x - rect.left()) / rect.width() * frame.width as f32)
+        .floor()
+        .clamp(0.0, frame.width.saturating_sub(1) as f32) as u32;
+    let y = ((position.y - rect.top()) / rect.height() * frame.height as f32)
+        .floor()
+        .clamp(0.0, frame.height.saturating_sub(1) as f32) as u32;
+    Some((x, y))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_mask_pointer(
+    response: &egui::Response,
+    frame: &Frame,
+    active_mask: MaskKind,
+    tool: BrushTool,
+    settings: BrushSettings,
+    sky_mask: &mut MaskLayer,
+    horizon_mask: &mut MaskLayer,
+    sky_mask_dirty: &mut bool,
+    overlay_dirty: &mut bool,
+    last_brush_position: &mut Option<(u32, u32)>,
+    freeze_ground: bool,
+    ground_horizon: &mut f32,
+    horizon_dragging: &mut bool,
+) -> anyhow::Result<bool> {
+    if response.drag_started() {
+        *last_brush_position = None;
+        if freeze_ground && let Some(position) = response.interact_pointer_pos() {
+            let line_y = response.rect.top() + response.rect.height() * *ground_horizon;
+            *horizon_dragging = (position.y - line_y).abs() <= 8.0;
+        }
+    }
+
+    if *horizon_dragging {
+        if (response.dragged() || response.drag_stopped())
+            && let Some(position) = response.interact_pointer_pos()
+        {
+            *ground_horizon =
+                ((position.y - response.rect.top()) / response.rect.height()).clamp(0.1, 0.95);
+        }
+        if response.drag_stopped() {
+            *horizon_dragging = false;
+        }
+        return Ok(false);
+    }
+
+    if tool == BrushTool::Autofill {
+        if response.clicked()
+            && let Some(position) = response.interact_pointer_pos()
+            && let Some(seed) = image_point(response.rect, position, frame)
+        {
+            let layer = match active_mask {
+                MaskKind::Sky => sky_mask,
+                MaskKind::Horizon => horizon_mask,
+            };
+            layer.autofill(frame, seed, settings.autofill_radius, 0.08)?;
+            if active_mask == MaskKind::Sky {
+                *sky_mask_dirty = true;
+            }
+            *overlay_dirty = true;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    if response.dragged() {
+        let Some(position) = response.interact_pointer_pos() else {
+            *last_brush_position = None;
+            return Ok(false);
+        };
+        let Some(point) = image_point(response.rect, position, frame) else {
+            return Ok(false);
+        };
+        let previous = last_brush_position.unwrap_or(point);
+        let (radius, value) = match tool {
+            BrushTool::Add => (settings.add_radius, u8::MAX),
+            BrushTool::Erase => (settings.erase_radius, 0),
+            BrushTool::Autofill => unreachable!(),
+        };
+        let layer = match active_mask {
+            MaskKind::Sky => sky_mask,
+            MaskKind::Horizon => horizon_mask,
+        };
+        layer.paint_stroke(previous, point, radius, value);
+        *last_brush_position = Some(point);
+        if active_mask == MaskKind::Sky {
+            *sky_mask_dirty = true;
+        }
+        *overlay_dirty = true;
+        return Ok(true);
+    } else if response.drag_stopped() {
+        *last_brush_position = None;
+    }
+    Ok(false)
+}
+
+fn development_source<'a>(stacked: Option<&'a Frame>, frames: &'a [Frame]) -> Option<&'a Frame> {
+    stacked.or_else(|| (frames.len() == 1).then(|| &frames[0]))
 }
 
 fn main() -> eframe::Result<()> {
@@ -285,4 +1516,33 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(NebulaApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn development_uses_the_only_imported_frame_before_stacking() {
+        let frame = Frame::new(1, 1, vec![0.1, 0.2, 0.3, 1.0]).unwrap();
+
+        assert!(std::ptr::eq(
+            development_source(None, std::slice::from_ref(&frame)).unwrap(),
+            &frame,
+        ));
+        assert!(development_source(None, &[]).is_none());
+    }
+
+    #[test]
+    fn development_prefers_the_stack_and_requires_one_frame_without_it() {
+        let first = Frame::new(1, 1, vec![0.1, 0.2, 0.3, 1.0]).unwrap();
+        let second = Frame::new(1, 1, vec![0.4, 0.5, 0.6, 1.0]).unwrap();
+        let stacked = Frame::new(1, 1, vec![0.7, 0.8, 0.9, 1.0]).unwrap();
+
+        assert!(development_source(None, &[first.clone(), second.clone()]).is_none());
+        assert!(std::ptr::eq(
+            development_source(Some(&stacked), &[first, second]).unwrap(),
+            &stacked,
+        ));
+    }
 }
