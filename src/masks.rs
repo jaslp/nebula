@@ -131,6 +131,25 @@ impl MaskLayer {
         self.base_pixels.fill(0);
     }
 
+    /// Restaura una máscara guardada en un proyecto (píxeles y píxeles base).
+    pub fn restore(
+        &mut self,
+        width: u32,
+        height: u32,
+        color: [u8; 3],
+        opacity: f32,
+        visible: bool,
+        pixels: Vec<u8>,
+    ) {
+        self.width = width;
+        self.height = height;
+        self.color = color;
+        self.opacity = opacity;
+        self.visible = visible;
+        self.pixels = pixels.clone();
+        self.base_pixels = pixels;
+    }
+
     pub fn replace_selection(&mut self, pixels: &[u8]) -> Result<()> {
         anyhow::ensure!(
             pixels.len() == self.pixels.len(),
