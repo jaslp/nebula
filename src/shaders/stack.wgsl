@@ -4,9 +4,9 @@ struct Params {
     mask_words_per_frame: u32,
     mode: u32,
     tile_pixels: u32,
-    _padding_0: u32,
-    _padding_1: u32,
-    _padding_2: u32,
+    flying_enabled: u32,
+    flying_sensitivity: f32,
+    _padding: u32,
 }
 
 @group(0) @binding(0) var<storage, read> frames: array<f32>;
@@ -251,8 +251,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    let flying_on = params.flying_enabled != 0u;
+    let flying_threshold = center_luminance + params.flying_sensitivity * robust_scale;
     var sum = vec4<f32>(0.0);
     var kept_count = 0u;
+    var flying_removed = 0u;
     for (var i = 0u; i < params.num_frames; i++) {
         if (!is_valid(i, pixel_index)) {
             continue;
@@ -265,10 +268,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             frames[base + 3u]
         );
         let sample_luminance = luminance(color);
+        if (flying_on && sample_luminance > flying_threshold) {
+            flying_removed++;
+            continue;
+        }
         if (!can_clip || (sample_luminance >= clip_low && sample_luminance <= clip_high)) {
             sum += color;
             kept_count++;
         }
+    }
+
+    let all_flying = flying_on && valid_count > 0u && flying_removed == valid_count;
+    if (all_flying) {
+        output[output_index] = 0.0;
+        output[output_index + 1u] = 0.0;
+        output[output_index + 2u] = 0.0;
+        output[output_index + 3u] = 0.0;
+        return;
     }
 
     let result = select(center, sum / f32(max(kept_count, 1u)), kept_count > 0u);

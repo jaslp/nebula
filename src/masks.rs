@@ -362,7 +362,7 @@ pub fn detect_sky_mask(preview: &Frame, width: u32, height: u32) -> Result<Vec<u
         "sky detection target dimensions must be non-zero"
     );
 
-    let skyline = estimate_skyline(preview)?;
+    let region = flood_sky_region(preview)?;
     let target_width = width as usize;
     let target_height = height as usize;
     let pixel_count = target_width
@@ -370,139 +370,105 @@ pub fn detect_sky_mask(preview: &Frame, width: u32, height: u32) -> Result<Vec<u
         .context("sky mask dimensions overflow")?;
     let scale_x = preview.width as f32 / width as f32;
     let scale_y = preview.height as f32 / height as f32;
-    let feather = (2.0 / scale_y).max(1.0);
-    let target_skyline: Vec<f32> = (0..target_width)
-        .map(|x| {
-            let source_x =
-                ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, preview.width as f32 - 1.0);
-            let left = source_x.floor() as usize;
-            let right = (left + 1).min(skyline.len() - 1);
-            let fraction = source_x - left as f32;
-            (skyline[left] * (1.0 - fraction) + skyline[right] * fraction) / scale_y
-        })
-        .collect();
     let mut mask = vec![0u8; pixel_count];
     for y in 0..target_height {
+        let source_y =
+            ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, preview.height as f32 - 1.0) as usize;
         let row = &mut mask[y * target_width..(y + 1) * target_width];
-        let row_y = y as f32 + 0.5;
         for (x, value) in row.iter_mut().enumerate() {
-            let boundary = target_skyline[x];
-            let start = boundary - feather * 0.5;
-            let end = boundary + feather * 0.5;
-            *value = if row_y <= start {
-                u8::MAX
-            } else if row_y >= end {
-                0
-            } else {
-                let t = (end - row_y) / feather;
-                (t * t * (3.0 - 2.0 * t) * u8::MAX as f32)
-                    .round()
-                    .clamp(0.0, u8::MAX as f32) as u8
-            };
+            let source_x =
+                ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, preview.width as f32 - 1.0) as usize;
+            *value = region[source_y * preview.width as usize + source_x];
         }
     }
+    feather_mask(&mut mask, target_width, target_height);
     Ok(mask)
 }
 
-fn estimate_skyline(frame: &Frame) -> Result<Vec<f32>> {
+/// Grow the sky as the region connected to the top edge whose color changes
+/// gradually. Unlike a single skyline, this follows irregular boundaries:
+/// buildings, trees and vegetation produce sharp local color jumps, so the
+/// flood stops at them instead of averaging across the whole column.
+fn flood_sky_region(frame: &Frame) -> Result<Vec<u8>> {
     let width = frame.width as usize;
     let height = frame.height as usize;
-    let min_y = (height / 12).max(3);
-    let max_y = (height * 95 / 100).min(height - 4);
-    anyhow::ensure!(max_y > min_y, "sky detection has no usable horizon range");
-
-    let rows = max_y - min_y + 1;
-    let max_step = (height / 64).clamp(2, 12);
-    let prior_y = height as f32 * 0.62;
-    let mut previous = vec![f32::INFINITY; rows];
-    let mut current = vec![f32::INFINITY; rows];
-    let backpointer_count = width
-        .checked_mul(rows)
-        .context("skyline path dimensions overflow")?;
-    let mut backpointers = vec![0u16; backpointer_count];
-
+    let mut mask = vec![0u8; width * height];
+    let mut queue = VecDeque::with_capacity(width);
     for x in 0..width {
-        for row in 0..rows {
-            let y = min_y + row;
-            let edge_cost = -horizon_edge_score(frame, x, y);
-            let normalized_distance = (y as f32 - prior_y) / height as f32;
-            let prior_cost = 0.08 * normalized_distance * normalized_distance;
-            if x == 0 {
-                current[row] = edge_cost + prior_cost;
+        mask[x] = u8::MAX;
+        queue.push_back(x);
+    }
+    // Max per-step color change allowed while growing. Sharp jumps (obstacle
+    // edges, horizon) exceed this and stop the flood.
+    let step_threshold_sq = 0.06f32 * 0.06f32;
+    let mut sky_count = width;
+    while let Some(index) = queue.pop_front() {
+        let x = index % width;
+        let y = index / width;
+        let current = rgb(frame, index);
+        let neighbors = [
+            (x + 1, y),
+            (x.wrapping_sub(1), y),
+            (x, y + 1),
+            (x, y.wrapping_sub(1)),
+        ];
+        for (nx, ny) in neighbors {
+            if nx >= width || ny >= height {
                 continue;
             }
-
-            let start = row.saturating_sub(max_step);
-            let end = (row + max_step).min(rows - 1);
-            let mut best_cost = f32::INFINITY;
-            let mut best_previous = start;
-            for (previous_row, &previous_cost) in
-                previous.iter().enumerate().take(end + 1).skip(start)
-            {
-                let distance = row.abs_diff(previous_row) as f32;
-                let transition_cost = 0.02 * distance + 0.002 * distance * distance;
-                let cost = previous_cost + transition_cost;
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_previous = previous_row;
-                }
+            let neighbor_index = ny * width + nx;
+            if mask[neighbor_index] != 0 {
+                continue;
             }
-            current[row] = edge_cost + prior_cost + best_cost;
-            backpointers[x * rows + row] = best_previous as u16;
-        }
-        std::mem::swap(&mut previous, &mut current);
-    }
-
-    let mut row = previous
-        .iter()
-        .enumerate()
-        .min_by(|left, right| left.1.total_cmp(right.1))
-        .map(|(index, _)| index)
-        .context("skyline path could not be calculated")?;
-    let mut skyline = vec![0.0; width];
-    for x in (0..width).rev() {
-        skyline[x] = (min_y + row) as f32;
-        if x > 0 {
-            row = backpointers[x * rows + row] as usize;
+            let neighbor = rgb(frame, neighbor_index);
+            if color_distance_squared(neighbor, current) >= step_threshold_sq {
+                continue;
+            }
+            mask[neighbor_index] = u8::MAX;
+            sky_count += 1;
+            queue.push_back(neighbor_index);
         }
     }
-
-    let mean_edge = skyline
-        .iter()
-        .enumerate()
-        .map(|(x, y)| horizon_edge_score(frame, x, *y as usize))
-        .sum::<f32>()
-        / width as f32;
+    let coverage = sky_count as f32 / (width * height) as f32;
     anyhow::ensure!(
-        mean_edge >= 0.08,
+        coverage <= 0.9,
         "no se detectó un horizonte con contraste suficiente"
     );
-    Ok(skyline)
+    Ok(mask)
 }
 
-fn horizon_edge_score(frame: &Frame, x: usize, y: usize) -> f32 {
-    let mut above = [0.0f32; 3];
-    let mut below = [0.0f32; 3];
-    let x_start = x.saturating_sub(1);
-    let x_end = (x + 1).min(frame.width as usize - 1);
-    let mut count = 0.0;
-    for sample_x in x_start..=x_end {
-        for offset in 1..=3 {
-            let upper = rgb(frame, (y - offset) * frame.width as usize + sample_x);
-            let lower = rgb(frame, (y + offset - 1) * frame.width as usize + sample_x);
-            for channel in 0..3 {
-                above[channel] += upper[channel];
-                below[channel] += lower[channel];
+/// Light blur that softens the binary sky boundary into a feathered edge.
+fn feather_mask(mask: &mut [u8], width: usize, height: usize) {
+    if width < 3 || height < 3 {
+        return;
+    }
+    let mut source = mask.to_vec();
+    let mut target = vec![0u8; mask.len()];
+    for _ in 0..2 {
+        for y in 1..height - 1 {
+            for x in 1..width - 1 {
+                let mut sum = 0u32;
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        sum += source[(y as i32 + dy) as usize * width + (x as i32 + dx) as usize]
+                            as u32;
+                    }
+                }
+                target[y * width + x] = (sum / 9) as u8;
             }
-            count += 1.0;
         }
+        // Preserve the outer border (sky must stay solid at the top edge).
+        for x in 0..width {
+            target[x] = source[x];
+            target[(height - 1) * width + x] = source[(height - 1) * width + x];
+        }
+        for y in 0..height {
+            target[y * width] = source[y * width];
+            target[y * width + width - 1] = source[y * width + width - 1];
+        }
+        std::mem::swap(&mut source, &mut target);
     }
-    for channel in 0..3 {
-        above[channel] /= count;
-        below[channel] /= count;
-    }
-    let distance = color_distance_squared(above, below).sqrt();
-    distance / (distance + 0.025)
+    mask.copy_from_slice(&source);
 }
 
 /// Paint a disk with a scanline: for each row, derive the horizontal span

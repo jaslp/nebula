@@ -163,6 +163,22 @@ fn complete_stack_tile(
     Ok(start.elapsed().as_secs_f32() * 1000.0)
 }
 
+/// Flying-object rejection settings for sky stacking (Nebulb `FlyingObjects`).
+#[derive(Clone, Copy, Debug)]
+pub struct FlyingSettings {
+    pub enabled: bool,
+    pub sensitivity: f32,
+}
+
+impl Default for FlyingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sensitivity: 2.0,
+        }
+    }
+}
+
 /// GPU context holding the device, queue and compute pipelines.
 pub struct GpuContext {
     pub device: wgpu::Device,
@@ -170,6 +186,8 @@ pub struct GpuContext {
     pub adapter_info: String,
     develop_bind_layout: wgpu::BindGroupLayout,
     develop_pipeline: wgpu::ComputePipeline,
+    lp_bind_layout: wgpu::BindGroupLayout,
+    lp_pipeline: wgpu::ComputePipeline,
 }
 
 impl GpuContext {
@@ -200,6 +218,7 @@ impl GpuContext {
         }))
         .context("failed to request GPU device")?;
         let (develop_bind_layout, develop_pipeline) = create_develop_pipeline(&device);
+        let (lp_bind_layout, lp_pipeline) = create_lp_pipeline(&device);
 
         Ok(Some(Self {
             device,
@@ -207,6 +226,8 @@ impl GpuContext {
             adapter_info,
             develop_bind_layout,
             develop_pipeline,
+            lp_bind_layout,
+            lp_pipeline,
         }))
     }
 
@@ -217,8 +238,9 @@ impl GpuContext {
         sigma: f32,
         mode: crate::stacking::StackMode,
         ground_mask: Option<crate::stacking::GroundMask>,
+        flying: &FlyingSettings,
     ) -> Result<(Frame, StackTimings)> {
-        self.stack_inner(frames, sigma, mode, ground_mask, None)
+        self.stack_inner(frames, sigma, mode, ground_mask, flying, None)
     }
 
     fn stack_inner(
@@ -227,10 +249,15 @@ impl GpuContext {
         sigma: f32,
         mode: crate::stacking::StackMode,
         ground_mask: Option<crate::stacking::GroundMask>,
+        flying: &FlyingSettings,
         max_tile_pixels: Option<usize>,
     ) -> Result<(Frame, StackTimings)> {
         anyhow::ensure!(!frames.is_empty(), "no frames to stack");
         anyhow::ensure!(sigma.is_finite() && sigma > 0.0, "sigma must be positive");
+        anyhow::ensure!(
+            flying.sensitivity.is_finite() && flying.sensitivity > 0.0,
+            "flying sensitivity must be positive"
+        );
         let width = frames[0].width;
         let height = frames[0].height;
         let pixel_count = (width as usize)
@@ -306,15 +333,17 @@ impl GpuContext {
             crate::stacking::StackMode::Sky => 0,
             crate::stacking::StackMode::Trails => 1,
         };
+        let flying_enabled = u32::from(flying.enabled);
+        let flying_sensitivity = flying.sensitivity;
         let initial_params = Params {
             num_frames: frame_count,
             sigma,
             mask_words_per_frame: mask_words_capacity as u32,
             mode: mode_value,
             tile_pixels: tile_capacity as u32,
-            _padding_0: 0,
-            _padding_1: 0,
-            _padding_2: 0,
+            flying_enabled,
+            flying_sensitivity,
+            _padding: 0,
         };
         let shader = self
             .device
@@ -445,9 +474,9 @@ impl GpuContext {
                 mask_words_per_frame: tile_pixels.div_ceil(32) as u32,
                 mode: mode_value,
                 tile_pixels: tile_pixels as u32,
-                _padding_0: 0,
-                _padding_1: 0,
-                _padding_2: 0,
+                flying_enabled,
+                flying_sensitivity,
+                _padding: 0,
             };
             self.queue
                 .write_buffer(&slot.params, 0, bytemuck::cast_slice(&[tile_params]));
@@ -675,6 +704,283 @@ impl GpuContext {
 
         Frame::new(width, height, output)
     }
+
+    /// Light-pollution reduction: estimate a smooth background surface over the
+    /// frame and subtract it scaled by `reduction` (0..5, Nebulb `GetLightPollutionReductionMax`).
+    /// Runs entirely on the GPU in banded passes; alpha (coverage) is left intact.
+    pub fn reduce_light_pollution(&self, frame: &Frame, reduction: f32) -> Result<Frame> {
+        anyhow::ensure!(
+            reduction.is_finite() && (0.0..=5.0).contains(&reduction),
+            "reduction must be in 0..=5"
+        );
+        if reduction <= 0.0 {
+            return Ok(frame.clone());
+        }
+        let width = frame.width;
+        let height = frame.height;
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .context("image dimensions overflow")?;
+        let limits = self.device.limits();
+        let tile_capacity = develop_tile_capacity(&limits, pixel_count, None)?;
+        let block_size = 16u32;
+        let grid_w = width.div_ceil(block_size);
+        let grid_h = height.div_ceil(block_size);
+        let grid_floats = (grid_w as usize)
+            .checked_mul(grid_h as usize)
+            .context("block grid overflow")?;
+        let grid_bytes = grid_floats
+            .checked_mul(std::mem::size_of::<f32>())
+            .context("grid size overflow")?;
+        let reduction_k = reduction / 5.0;
+        let blur_radius = (grid_w as usize / 4).clamp(4, 64) as u32;
+
+        // Band rows: whole blocks, sized to the tile pixel budget.
+        let rows_per_tile = tile_capacity / (width as usize).max(1);
+        let mut band_rows = (rows_per_tile / (block_size as usize)).max(1) * (block_size as usize);
+        band_rows = band_rows.min(height as usize);
+        let band_pixels = band_rows * (width as usize);
+        let band_bytes = band_pixels
+            .checked_mul(std::mem::size_of::<[f32; 4]>())
+            .context("band size overflow")?;
+
+        let blocks_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lp-blocks"),
+            size: grid_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let temp_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lp-temp"),
+            size: grid_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let surface_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lp-surface"),
+            size: grid_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let input_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lp-in-band"),
+            size: band_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let output_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lp-out-band"),
+            size: band_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lp-staging-band"),
+            size: band_bytes as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("lp-params"),
+                contents: bytemuck::cast_slice(&[LpParams {
+                    width,
+                    height,
+                    block_size,
+                    grid_w,
+                    grid_h,
+                    reduction_k,
+                    blur_radius,
+                    stage: 0,
+                    band_row0: 0,
+                    band_rows: band_rows as u32,
+                    _pad0: 0,
+                    _pad1: 0,
+                }]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lp-bind-group"),
+            layout: &self.lp_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: blocks_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: temp_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: surface_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: output_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut output = vec![0.0; frame.pixels.len()];
+        let mut row0 = 0usize;
+        // Phase A: per-band block means.
+        while row0 < height as usize {
+            let rows = band_rows.min(height as usize - row0);
+            let band_pixels = rows * (width as usize);
+            let start = row0 * (width as usize) * 4;
+            self.queue.write_buffer(
+                &input_buf,
+                0,
+                bytemuck::cast_slice(&frame.pixels[start..start + band_pixels * 4]),
+            );
+            let p = LpParams {
+                width,
+                height,
+                block_size,
+                grid_w,
+                grid_h,
+                reduction_k,
+                blur_radius,
+                stage: 0,
+                band_row0: row0 as u32,
+                band_rows: rows as u32,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            self.queue
+                .write_buffer(&params_buf, 0, bytemuck::cast_slice(&[p]));
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("lp-encoder"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("lp-blocks-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.lp_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(((rows as u32 / block_size) * grid_w).div_ceil(256), 1, 1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+            row0 += rows;
+        }
+
+        // Phase B: blur the full grid (two separable dispatches).
+        let grid_dispatch = (grid_w as u32 * grid_h as u32).div_ceil(256);
+        for stage in [1u32, 2u32] {
+            let p = LpParams {
+                width,
+                height,
+                block_size,
+                grid_w,
+                grid_h,
+                reduction_k,
+                blur_radius,
+                stage,
+                band_row0: 0,
+                band_rows: 0,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            self.queue
+                .write_buffer(&params_buf, 0, bytemuck::cast_slice(&[p]));
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("lp-encoder"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("lp-blur-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.lp_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(grid_dispatch, 1, 1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+        }
+
+        // Phase C: apply per band and read back.
+        row0 = 0;
+        while row0 < height as usize {
+            let rows = band_rows.min(height as usize - row0);
+            let band_pixels = rows * (width as usize);
+            let band_byte_count = band_pixels
+                .checked_mul(std::mem::size_of::<[f32; 4]>())
+                .context("band overflow")?;
+            let start = row0 * (width as usize) * 4;
+            self.queue.write_buffer(
+                &input_buf,
+                0,
+                bytemuck::cast_slice(&frame.pixels[start..start + band_pixels * 4]),
+            );
+            let p = LpParams {
+                width,
+                height,
+                block_size,
+                grid_w,
+                grid_h,
+                reduction_k,
+                blur_radius,
+                stage: 3,
+                band_row0: row0 as u32,
+                band_rows: rows as u32,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            self.queue
+                .write_buffer(&params_buf, 0, bytemuck::cast_slice(&[p]));
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("lp-encoder"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("lp-apply-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.lp_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(band_pixels.div_ceil(256) as u32, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&output_buf, 0, &staging_buf, 0, band_byte_count as u64);
+            self.queue.submit(Some(encoder.finish()));
+
+            let slice = staging_buf.slice(..band_byte_count as u64);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })?;
+            rx.recv().context("lp readback channel closed")??;
+            let data = slice.get_mapped_range().context("failed to map lp band")?;
+            output[start..start + band_pixels * 4].copy_from_slice(bytemuck::cast_slice(&data));
+            drop(data);
+            staging_buf.unmap();
+            row0 += rows;
+        }
+
+        Frame::new(width, height, output)
+    }
 }
 
 fn develop_tile_capacity(
@@ -760,6 +1066,81 @@ fn create_develop_pipeline(
     (bind_layout, pipeline)
 }
 
+fn create_lp_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("lp-shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/lp.wgsl").into()),
+    });
+    let storage_rw = || wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only: false },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("lp-bind-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: storage_rw(),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: storage_rw(),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: storage_rw(),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: storage_rw(),
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("lp-layout"),
+        bind_group_layouts: &[Some(&bind_layout)],
+        ..Default::default()
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("lp-pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (bind_layout, pipeline)
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -768,9 +1149,9 @@ struct Params {
     mask_words_per_frame: u32,
     mode: u32,
     tile_pixels: u32,
-    _padding_0: u32,
-    _padding_1: u32,
-    _padding_2: u32,
+    flying_enabled: u32,
+    flying_sensitivity: f32,
+    _padding: u32,
 }
 
 #[repr(C)]
@@ -784,6 +1165,23 @@ struct DevelopParams {
     gain_r: f32,
     gain_g: f32,
     gain_b: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct LpParams {
+    width: u32,
+    height: u32,
+    block_size: u32,
+    grid_w: u32,
+    grid_h: u32,
+    reduction_k: f32,
+    blur_radius: u32,
+    stage: u32,
+    band_row0: u32,
+    band_rows: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[cfg(test)]
@@ -873,11 +1271,26 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let (sky, _) = gpu.stack(&frames, 2.5, StackMode::Sky, None).unwrap();
+        let (sky, _) = gpu
+            .stack(
+                &frames,
+                2.5,
+                StackMode::Sky,
+                None,
+                &FlyingSettings::default(),
+            )
+            .unwrap();
         assert!((sky.pixels[0] - 0.1).abs() < 1e-5);
 
         let (tiled_sky, _) = gpu
-            .stack_inner(&frames, 2.5, StackMode::Sky, None, Some(384))
+            .stack_inner(
+                &frames,
+                2.5,
+                StackMode::Sky,
+                None,
+                &FlyingSettings::default(),
+                Some(384),
+            )
             .unwrap();
         assert!(
             sky.pixels
@@ -886,7 +1299,113 @@ mod tests {
                 .all(|(whole, tiled)| (whole - tiled).abs() < 1e-5)
         );
 
-        let (trails, _) = gpu.stack(&frames, 2.5, StackMode::Trails, None).unwrap();
+        let (trails, _) = gpu
+            .stack(
+                &frames,
+                2.5,
+                StackMode::Trails,
+                None,
+                &FlyingSettings::default(),
+            )
+            .unwrap();
         assert!((trails.pixels[0] - 0.9).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gpu_flying_rejection_removes_transient_pixel() {
+        let gpu = match GpuContext::new() {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) => {
+                eprintln!("Skipping GPU flying test: no adapter available");
+                return;
+            }
+            Err(error) => {
+                eprintln!("Skipping GPU flying test: {error:#}");
+                return;
+            }
+        };
+        // 4 frames (< 6) so sigma-clipping is disabled; stars let alignment
+        // succeed; a transient at (0,0) in frame 0 only. Flying rejection must
+        // clean it; without it the transient contaminates the mean.
+        let stars = [(4, 4), (10, 8), (20, 6), (8, 20)];
+        let frames = (0..4)
+            .map(|index| {
+                let mut pixels = vec![0.1; 32 * 32 * 4];
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel[3] = 1.0;
+                }
+                for &(x, y) in &stars {
+                    let pixel = (y * 32 + x) as usize * 4;
+                    pixels[pixel..pixel + 4].copy_from_slice(&[0.8, 0.8, 0.8, 1.0]);
+                }
+                if index == 0 {
+                    pixels[..4].copy_from_slice(&[0.9, 0.9, 0.9, 1.0]);
+                }
+                Frame::new(32, 32, pixels).unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        let (clean, _) = gpu
+            .stack(
+                &frames,
+                2.5,
+                StackMode::Sky,
+                None,
+                &FlyingSettings {
+                    enabled: true,
+                    sensitivity: 1.0,
+                },
+            )
+            .unwrap();
+        assert!(
+            clean.pixels[0] < 0.2,
+            "transient not rejected: {:?}",
+            clean.pixels[0]
+        );
+
+        let (dirty, _) = gpu
+            .stack(
+                &frames,
+                2.5,
+                StackMode::Sky,
+                None,
+                &FlyingSettings::default(),
+            )
+            .unwrap();
+        assert!(
+            dirty.pixels[0] > 0.2,
+            "transient should survive without rejection"
+        );
+    }
+
+    #[test]
+    fn gpu_light_pollution_subtracts_background() {
+        let gpu = match GpuContext::new() {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) => {
+                eprintln!("Skipping GPU light-pollution test: no adapter available");
+                return;
+            }
+            Err(error) => {
+                eprintln!("Skipping GPU light-pollution test: {error:#}");
+                return;
+            }
+        };
+        // Uniform background 0.2 with full coverage; reduction 5 removes it fully.
+        let mut pixels = vec![0.2; 32 * 32 * 4];
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 1.0;
+        }
+        let frame = Frame::new(32, 32, pixels).unwrap();
+        let out = gpu.reduce_light_pollution(&frame, 5.0).unwrap();
+        assert!(
+            out.pixels[0] < 0.05,
+            "background not removed: {:?}",
+            out.pixels[0]
+        );
+        assert!((out.pixels[3] - 1.0).abs() < 1e-5, "alpha must stay intact");
+        // reduction 0 is a no-op clone.
+        let zero = gpu.reduce_light_pollution(&frame, 0.0).unwrap();
+        assert_eq!(zero.pixels, frame.pixels);
     }
 }

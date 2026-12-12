@@ -19,7 +19,7 @@ mod widgets;
 
 use anyhow::Context;
 use eframe::egui;
-use gpu::{Frame, GpuContext, StackTimings};
+use gpu::{FlyingSettings, Frame, GpuContext, StackTimings};
 use icons::Icon;
 use masks::{BrushSettings, BrushTool, MaskKind, MaskLayer};
 use project::ProjectFile;
@@ -54,6 +54,7 @@ struct DevelopSettings {
     gamma: f32,
     wb_temp: f32,
     wb_tint: f32,
+    light_pollution: f32,
     tone: tone::DevelopAdjustments,
 }
 
@@ -78,11 +79,14 @@ struct NebulaApp {
     ground_horizon: f32,
     ground_feather: f32,
     sigma: f32,
+    flying_objects: bool,
+    flying_sensitivity: f32,
     black: f32,
     white: f32,
     gamma: f32,
     wb_temp: f32,
     wb_tint: f32,
+    light_pollution: f32,
     tone: tone::DevelopAdjustments,
     status: String,
     texture: Option<egui::TextureHandle>,
@@ -107,6 +111,7 @@ struct NebulaApp {
     show_highlight_clipping: bool,
     show_shadow_clipping: bool,
     last_brush_position: Option<(u32, u32)>,
+    last_overlay_update: Option<std::time::Instant>,
     horizon_dragging: bool,
     project_path: Option<PathBuf>,
     recent_projects: Vec<PathBuf>,
@@ -155,11 +160,14 @@ impl NebulaApp {
             ground_horizon: 0.65,
             ground_feather: 0.02,
             sigma: 2.5,
+            flying_objects: false,
+            flying_sensitivity: 2.0,
             black: 0.0,
             white: 1.0,
             gamma: 1.0,
             wb_temp: 0.0,
             wb_tint: 0.0,
+            light_pollution: 0.0,
             tone: tone::DevelopAdjustments::default(),
             status: "Listo para importar".to_string(),
             texture: None,
@@ -184,6 +192,7 @@ impl NebulaApp {
             show_highlight_clipping: false,
             show_shadow_clipping: false,
             last_brush_position: None,
+            last_overlay_update: None,
             horizon_dragging: false,
             project_path: None,
             recent_projects,
@@ -230,6 +239,7 @@ impl NebulaApp {
             gamma: self.gamma,
             wb_temp: self.wb_temp,
             wb_tint: self.wb_tint,
+            light_pollution: self.light_pollution,
             tone: self.tone,
         }
     }
@@ -481,6 +491,10 @@ impl NebulaApp {
         let frame_count = frames.len();
         let sigma = self.sigma;
         let mode = self.stack_mode;
+        let flying = FlyingSettings {
+            enabled: self.flying_objects,
+            sensitivity: self.flying_sensitivity,
+        };
         let ground_mask = self.freeze_ground.then_some(GroundMask {
             horizon: self.ground_horizon,
             feather: self.ground_feather,
@@ -496,14 +510,14 @@ impl NebulaApp {
         let worker = std::thread::Builder::new()
             .name("nebula-stack".to_string())
             .spawn(move || {
-                let result = gpu.stack(&frames, sigma, mode, ground_mask).and_then(
-                    |(mut frame, timings)| {
+                let result = gpu
+                    .stack(&frames, sigma, mode, ground_mask, &flying)
+                    .and_then(|(mut frame, timings)| {
                         if let Some(mask) = sky_mask {
                             stacking::apply_sky_mask(&mut frame, &frames[0], &mask)?;
                         }
                         Ok((frame, timings))
-                    },
-                );
+                    });
                 let _ = sender.send(result);
             });
         match worker {
@@ -649,11 +663,14 @@ impl NebulaApp {
         self.ground_horizon = 0.65;
         self.ground_feather = 0.02;
         self.sigma = 2.5;
+        self.flying_objects = false;
+        self.flying_sensitivity = 2.0;
         self.black = 0.0;
         self.white = 1.0;
         self.gamma = 1.0;
         self.wb_temp = 0.0;
         self.wb_tint = 0.0;
+        self.light_pollution = 0.0;
         self.tone = tone::DevelopAdjustments::default();
         self.status = "Listo para importar".to_string();
         self.texture_dirty = true;
@@ -717,11 +734,14 @@ impl NebulaApp {
         self.ground_horizon = file.ground_horizon;
         self.ground_feather = file.ground_feather;
         self.sigma = file.sigma;
+        self.flying_objects = file.flying_objects;
+        self.flying_sensitivity = file.flying_sensitivity;
         self.black = file.black;
         self.white = file.white;
         self.gamma = file.gamma;
         self.wb_temp = file.wb_temp;
         self.wb_tint = file.wb_tint;
+        self.light_pollution = file.light_pollution;
         self.tone = file.tone;
         if let Some(save) = file.sky_mask.as_ref().filter(|m| {
             self.frames
@@ -787,11 +807,14 @@ impl NebulaApp {
             ground_horizon: self.ground_horizon,
             ground_feather: self.ground_feather,
             sigma: self.sigma,
+            flying_objects: self.flying_objects,
+            flying_sensitivity: self.flying_sensitivity,
             black: self.black,
             white: self.white,
             gamma: self.gamma,
             wb_temp: self.wb_temp,
             wb_tint: self.wb_tint,
+            light_pollution: self.light_pollution,
             tone: self.tone,
             sky_mask: project::MaskSave::from_layer(Some(&self.sky_mask)),
             horizon_mask: project::MaskSave::from_layer(Some(&self.horizon_mask)),
@@ -1399,6 +1422,22 @@ impl eframe::App for NebulaApp {
                                 },
                             );
                             widgets::slider(ui, "Sigma", &mut self.sigma, 0.5..=5.0, 2.5, 1, Track::Plain);
+                            ui.checkbox(&mut self.flying_objects, "Rechazar objetos voladores (cielo)");
+                            if self.flying_objects {
+                                widgets::slider(
+                                    ui,
+                                    "Sensibilidad voladores",
+                                    &mut self.flying_sensitivity,
+                                    0.5..=5.0,
+                                    2.0,
+                                    1,
+                                    Track::Plain,
+                                );
+                                widgets::hint(
+                                    ui,
+                                    "Descarta transientes brillantes (meteoros, satélites, aviones) que no están alineados con las estrellas.",
+                                );
+                            }
                             ui.checkbox(&mut self.freeze_ground, "Congelar suelo desde la primera toma");
                             if self.freeze_ground {
                                 widgets::slider(
@@ -1692,6 +1731,20 @@ impl eframe::App for NebulaApp {
                                 Track::Plain,
                             )
                             .changed();
+                            reveal_changed |= widgets::slider(
+                                ui,
+                                "Contaminación lumínica",
+                                &mut self.light_pollution,
+                                0.0..=5.0,
+                                0.0,
+                                1,
+                                Track::Plain,
+                            )
+                            .changed();
+                            widgets::hint(
+                                ui,
+                                "Resta la superficie de fondo estimada (Nebulb: máximo 5). Aplica también a trazas.",
+                            );
                         });
 
                         if reveal_changed && self.preview_source.is_some() {
@@ -1769,14 +1822,23 @@ impl eframe::App for NebulaApp {
                     self.texture = Some(texture);
                     self.texture_dirty = false;
                 }
-                if self.mask_overlay_dirty || self.mask_overlay_texture.is_none() {
+                // The mask overlay is drawn over a panel-bounded preview, so
+                // compositing it at full 4096 resolution is wasted work. Cap it
+                // lower to cut the per-recompose CPU cost (the real brush bottleneck).
+                let overlay_limit = preview_limit.min(1600);
+                let now = std::time::Instant::now();
+                let throttled = self.last_brush_position.is_some()
+                    && self
+                        .last_overlay_update
+                        .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(60));
+                if !throttled && (self.mask_overlay_dirty || self.mask_overlay_texture.is_none()) {
                     let overlay = masks::overlay_image_preview(
                         f,
                         &self.sky_mask,
                         &self.horizon_mask,
                         self.show_highlight_clipping,
                         self.show_shadow_clipping,
-                        preview_limit,
+                        overlay_limit,
                     );
                     match overlay {
                         Ok(overlay) => {
@@ -1786,6 +1848,7 @@ impl eframe::App for NebulaApp {
                                 egui::TextureOptions::LINEAR,
                             ));
                             self.mask_overlay_dirty = false;
+                            self.last_overlay_update = Some(now);
                         }
                         Err(error) => {
                             self.status = format!("Error al actualizar máscaras: {error:#}");
@@ -1930,13 +1993,14 @@ fn develop_base(
     )
     .map(|g| [g[0], g[1], g[2]])
     .unwrap_or([1.0, 1.0, 1.0]);
-    gpu.develop(
-        source,
-        settings.black,
-        settings.white,
-        settings.gamma,
-        gains,
-    )
+    let lp_frame;
+    let input = if settings.light_pollution > 0.0 {
+        lp_frame = gpu.reduce_light_pollution(source, settings.light_pollution)?;
+        &lp_frame
+    } else {
+        source
+    };
+    gpu.develop(input, settings.black, settings.white, settings.gamma, gains)
 }
 
 fn brush_settings_path() -> anyhow::Result<PathBuf> {

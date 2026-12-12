@@ -80,11 +80,14 @@ pub struct ProjectFile {
     pub ground_horizon: f32,
     pub ground_feather: f32,
     pub sigma: f32,
+    pub flying_objects: bool,
+    pub flying_sensitivity: f32,
     pub black: f32,
     pub white: f32,
     pub gamma: f32,
     pub wb_temp: f32,
     pub wb_tint: f32,
+    pub light_pollution: f32,
     pub tone: DevelopAdjustments,
     pub sky_mask: Option<MaskSave>,
     pub horizon_mask: Option<MaskSave>,
@@ -99,11 +102,14 @@ impl Default for ProjectFile {
             ground_horizon: 0.65,
             ground_feather: 0.02,
             sigma: 2.5,
+            flying_objects: false,
+            flying_sensitivity: 2.0,
             black: 0.0,
             white: 1.0,
             gamma: 1.0,
             wb_temp: 0.0,
             wb_tint: 0.0,
+            light_pollution: 0.0,
             tone: DevelopAdjustments::default(),
             sky_mask: None,
             horizon_mask: None,
@@ -128,7 +134,7 @@ impl ProjectFile {
         }
         out.push_str("\n[stack]\n");
         out.push_str(&format!(
-            "stack_mode={}\nfreeze_ground={}\nground_horizon={}\nground_feather={}\nsigma={}\n",
+            "stack_mode={}\nfreeze_ground={}\nground_horizon={}\nground_feather={}\nsigma={}\nflying_objects={}\nflying_sensitivity={}\n",
             match self.stack_mode {
                 StackMode::Sky => "sky",
                 StackMode::Trails => "trails",
@@ -137,11 +143,13 @@ impl ProjectFile {
             self.ground_horizon,
             self.ground_feather,
             self.sigma,
+            self.flying_objects,
+            self.flying_sensitivity,
         ));
         out.push_str("\n[develop]\n");
         out.push_str(&format!(
-            "black={}\nwhite={}\ngamma={}\nwb_temp={}\nwb_tint={}\n",
-            self.black, self.white, self.gamma, self.wb_temp, self.wb_tint,
+            "black={}\nwhite={}\ngamma={}\nwb_temp={}\nwb_tint={}\nlight_pollution={}\n",
+            self.black, self.white, self.gamma, self.wb_temp, self.wb_tint, self.light_pollution,
         ));
         out.push_str(&format!(
             "exposure_ev={}\nwhites={}\nhighlights={}\nblacks={}\nshadows={}\ncontrast={}\nintensity={}\nsaturation={}\n",
@@ -235,6 +243,12 @@ impl ProjectFile {
                         project.ground_feather = parse_float(value, "ground_feather", n)?
                     }
                     "sigma" => project.sigma = parse_float(value, "sigma", n)?,
+                    "flying_objects" => {
+                        project.flying_objects = parse_bool(value, "flying_objects", n)?
+                    }
+                    "flying_sensitivity" => {
+                        project.flying_sensitivity = parse_float(value, "flying_sensitivity", n)?
+                    }
                     other => bail!("ajuste [stack] desconocido {other:?} (línea {n})"),
                 },
                 Section::Develop => match key {
@@ -243,6 +257,9 @@ impl ProjectFile {
                     "gamma" => project.gamma = parse_float(value, "gamma", n)?,
                     "wb_temp" => project.wb_temp = parse_float(value, "wb_temp", n)?,
                     "wb_tint" => project.wb_tint = parse_float(value, "wb_tint", n)?,
+                    "light_pollution" => {
+                        project.light_pollution = parse_float(value, "light_pollution", n)?
+                    }
                     "exposure_ev" => {
                         project.tone.exposure_ev = parse_double(value, "exposure_ev", n)?
                     }
