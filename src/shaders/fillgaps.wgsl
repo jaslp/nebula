@@ -1,9 +1,9 @@
 // Star-trail gap fill (Nebulb FillGaps/GapSize, inferred semantics).
 //
-// Fills pixels rejected as flying objects (mask >= 200) by copying the nearest
-// bright non-rejected neighbor within `gap_size` pixels. Non-rejected pixels are
-// copied unchanged. No shared memory: neighbors are read from global buffers
-// (gap capped at 4 -> at most 81 reads/pixel), avoiding workgroup-storage limits.
+// Fills pixels rejected as flying objects (mask >= 200) by averaging the bright
+// non-rejected neighbors within `gap_size` pixels. Non-rejected pixels are copied
+// unchanged. No shared memory: neighbors are read from global buffers (gap capped
+// at 8), avoiding workgroup-storage limits.
 
 struct FillParams {
     width: u32,
@@ -28,7 +28,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= n) {
         return;
     }
-    let gap = min(params.gap_size, 4u);
+    let gap = min(params.gap_size, 8u);
     let src = i * 4u;
     let own_r = input[src];
     let own_g = input[src + 1u];
@@ -45,10 +45,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let x = i % params.width;
     let y = i / params.width;
-    var best_lum = -1.0;
-    var best_r = 0.0;
-    var best_g = 0.0;
-    var best_b = 0.0;
+    var sum_r = 0.0;
+    var sum_g = 0.0;
+    var sum_b = 0.0;
+    var count = 0.0;
     for (var dy = -i32(gap); dy <= i32(gap); dy++) {
         for (var dx = -i32(gap); dx <= i32(gap); dx++) {
             let nx = i32(x) + dx;
@@ -61,19 +61,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             let js = j * 4u;
-            let l = lum(input[js], input[js + 1u], input[js + 2u]);
-            if (l > 0.02 && l > best_lum) {
-                best_lum = l;
-                best_r = input[js];
-                best_g = input[js + 1u];
-                best_b = input[js + 2u];
+            let r = input[js];
+            let g = input[js + 1u];
+            let b = input[js + 2u];
+            if (lum(r, g, b) > 0.3) {
+                sum_r += r;
+                sum_g += g;
+                sum_b += b;
+                count += 1.0;
             }
         }
     }
-    if (best_lum >= 0.0) {
-        output[src] = best_r;
-        output[src + 1u] = best_g;
-        output[src + 2u] = best_b;
+    if (count > 0.0) {
+        output[src] = sum_r / count;
+        output[src + 1u] = sum_g / count;
+        output[src + 2u] = sum_b / count;
         output[src + 3u] = own_a;
     } else {
         output[src] = own_r;

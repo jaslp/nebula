@@ -1136,7 +1136,7 @@ impl GpuContext {
             mask.len() == (frame.width as usize) * (frame.height as usize),
             "mask size mismatch"
         );
-        anyhow::ensure!((1..=4).contains(&gap_size), "gap_size must be 1..=4");
+        anyhow::ensure!((1..=8).contains(&gap_size), "gap_size must be 1..=8");
         let width = frame.width;
         let height = frame.height;
         let pixel_count = (width as usize)

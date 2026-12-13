@@ -1490,7 +1490,7 @@ impl eframe::App for NebulaApp {
                                         ui,
                                         "Tamaño de hueco",
                                         &mut self.gap_size,
-                                        1.0..=4.0,
+                                        1.0..=8.0,
                                         4.0,
                                         0,
                                         Track::Plain,
