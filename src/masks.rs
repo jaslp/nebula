@@ -385,6 +385,34 @@ pub fn detect_sky_mask(preview: &Frame, width: u32, height: u32) -> Result<Vec<u
     Ok(mask)
 }
 
+/// Nearest-neighbor resample of a full-resolution mask to a target size, so the
+/// sky mask matches a preview frame's resolution before LP/stacking.
+pub fn downsample_mask(mask: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let dst_w = dst_w as usize;
+    let dst_h = dst_h as usize;
+    let mut out = vec![0u8; dst_w * dst_h];
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || mask.len() != src_w as usize * src_h as usize
+    {
+        return out;
+    }
+    for y in 0..dst_h {
+        let sy = ((y as f32 + 0.5) * src_h as f32 / dst_h as f32 - 0.5)
+            .clamp(0.0, src_h as f32 - 1.0) as usize;
+        let src_row = sy * src_w as usize;
+        let dst_row = y * dst_w;
+        for x in 0..dst_w {
+            let sx = ((x as f32 + 0.5) * src_w as f32 / dst_w as f32 - 0.5)
+                .clamp(0.0, src_w as f32 - 1.0) as usize;
+            out[dst_row + x] = mask[src_row + sx];
+        }
+    }
+    out
+}
+
 /// Grow the sky as the region connected to the top edge whose color changes
 /// gradually. Unlike a single skyline, this follows irregular boundaries:
 /// buildings, trees and vegetation produce sharp local color jumps, so the
@@ -398,8 +426,17 @@ fn flood_sky_region(frame: &Frame) -> Result<Vec<u8>> {
         mask[x] = u8::MAX;
         queue.push_back(x);
     }
+    // Luminance gate: the sky is the brighter region attached to the top edge.
+    // Pixels much darker than the seed row (ground, shadowed obstacles) are
+    // excluded, which stops the flood at gradual horizons a per-step threshold
+    // cannot catch.
+    let seed_lum: f32 = (0..width)
+        .map(|x| luminance_from_rgb(rgb(frame, x)))
+        .sum::<f32>()
+        / width as f32;
+    let lum_gate = seed_lum * 0.4;
     // Max per-step color change allowed while growing. Sharp jumps (obstacle
-    // edges, horizon) exceed this and stop the flood.
+    // edges) exceed this and stop the flood.
     let step_threshold_sq = 0.06f32 * 0.06f32;
     let mut sky_count = width;
     while let Some(index) = queue.pop_front() {
@@ -421,6 +458,9 @@ fn flood_sky_region(frame: &Frame) -> Result<Vec<u8>> {
                 continue;
             }
             let neighbor = rgb(frame, neighbor_index);
+            if luminance_from_rgb(neighbor) < lum_gate {
+                continue;
+            }
             if color_distance_squared(neighbor, current) >= step_threshold_sq {
                 continue;
             }
@@ -430,8 +470,10 @@ fn flood_sky_region(frame: &Frame) -> Result<Vec<u8>> {
         }
     }
     let coverage = sky_count as f32 / (width * height) as f32;
+    // Only reject when the flood never stopped (near-uniform image, no horizon).
+    // A mostly-sky photo with a thin foreground legitimately covers 0.9-0.98.
     anyhow::ensure!(
-        coverage <= 0.9,
+        coverage <= 0.98,
         "no se detectó un horizonte con contraste suficiente"
     );
     Ok(mask)
@@ -732,6 +774,30 @@ mod tests {
             assert_eq!(mask[55 * width + x], 0);
         }
         assert!(mask.iter().any(|value| *value > 0 && *value < u8::MAX));
+    }
+
+    #[test]
+    fn magic_wand_accepts_mostly_sky_photo_with_thin_foreground() {
+        let (width, height) = (100, 100);
+        let mut pixels = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for _x in 0..width {
+                let color = if y < 95 {
+                    let glow = y as f32 / height as f32 * 0.02;
+                    [0.1 + glow, 0.1 + glow, 0.12 + glow]
+                } else {
+                    [0.02, 0.02, 0.02]
+                };
+                pixels.extend([color[0], color[1], color[2], 1.0]);
+            }
+        }
+        let preview = Frame::new(width as u32, height as u32, pixels).unwrap();
+
+        let mask = detect_sky_mask(&preview, width as u32, height as u32).unwrap();
+
+        assert_eq!(mask[0], u8::MAX);
+        assert_eq!(mask[10 * width], u8::MAX);
+        assert_eq!(mask[99 * width], 0);
     }
 
     #[test]

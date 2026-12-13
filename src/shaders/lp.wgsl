@@ -46,7 +46,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stage = params.stage;
 
     if (stage == 0u) {
-        // One invocation per block in the current band.
+        // One invocation per block in the current band; per-channel mean RGB.
         let index = gid.x;
         let band_blocks = (params.band_rows / params.block_size) * params.grid_w;
         if (index >= band_blocks) {
@@ -58,26 +58,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let y0 = by * i32(params.block_size);
         let x1 = min(x0 + i32(params.block_size), i32(params.width));
         let y1 = min(y0 + i32(params.block_size), i32(params.height));
-        var sum = 0.0;
+        var sum_r = 0.0;
+        var sum_g = 0.0;
+        var sum_b = 0.0;
         var count = 0.0;
         for (var y = y0; y < y1; y++) {
             for (var x = x0; x < x1; x++) {
-                let idx = (u32(y) * params.width + u32(x)) * 4u;
+                let idx = ((u32(y) - params.band_row0) * params.width + u32(x)) * 4u;
                 let alpha = frames[idx + 3u];
                 if (alpha <= 0.0) {
                     continue;
                 }
-                let color = vec4<f32>(frames[idx], frames[idx + 1u], frames[idx + 2u], alpha);
-                sum += luminance(color);
+                sum_r += frames[idx];
+                sum_g += frames[idx + 1u];
+                sum_b += frames[idx + 2u];
                 count += 1.0;
             }
         }
-        blocks[by * i32(params.grid_w) + bx] = select(0.0, sum / count, count > 0.0);
+        let bi = 3u * (u32(by) * params.grid_w + u32(bx));
+        let inv = select(0.0, 1.0 / count, count > 0.0);
+        blocks[bi] = sum_r * inv;
+        blocks[bi + 1u] = sum_g * inv;
+        blocks[bi + 2u] = sum_b * inv;
         return;
     }
 
     if (stage == 1u || stage == 2u) {
-        // Separable blur over the block grid.
+        // Separable blur over the block grid, per channel (3 floats per block).
         let index = gid.x;
         let total = params.grid_w * params.grid_h;
         if (index >= total) {
@@ -86,34 +93,46 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let x = i32(index % params.grid_w);
         let y = i32(index / params.grid_w);
         let r = i32(params.blur_radius);
-        var sum = 0.0;
+        var sr = 0.0;
+        var sg = 0.0;
+        var sb = 0.0;
         var weight = 0.0;
         if (stage == 1u) {
             for (var dx = -r; dx <= r; dx++) {
                 let sx = clamp_index(x + dx, i32(params.grid_w) - 1);
                 let w = f32(r + 1 - abs(dx));
-                sum += blocks[y * i32(params.grid_w) + sx] * w;
+                let b = 3u * (u32(y) * params.grid_w + u32(sx));
+                sr += blocks[b] * w;
+                sg += blocks[b + 1u] * w;
+                sb += blocks[b + 2u] * w;
                 weight += w;
             }
         } else {
             for (var dy = -r; dy <= r; dy++) {
                 let sy = clamp_index(y + dy, i32(params.grid_h) - 1);
                 let w = f32(r + 1 - abs(dy));
-                sum += temp[sy * i32(params.grid_w) + x] * w;
+                let b = 3u * (u32(sy) * params.grid_w + u32(x));
+                sr += temp[b] * w;
+                sg += temp[b + 1u] * w;
+                sb += temp[b + 2u] * w;
                 weight += w;
             }
         }
-        let out = sum / weight;
+        let o = 3u * (u32(y) * params.grid_w + u32(x));
         if (stage == 1u) {
-            temp[y * i32(params.grid_w) + x] = out;
+            temp[o] = sr / weight;
+            temp[o + 1u] = sg / weight;
+            temp[o + 2u] = sb / weight;
         } else {
-            surface[y * i32(params.grid_w) + x] = out;
+            surface[o] = sr / weight;
+            surface[o + 1u] = sg / weight;
+            surface[o + 2u] = sb / weight;
         }
         return;
     }
 
     if (stage == 3u) {
-        // Apply over band pixels: bilinear sample of the smoothed surface.
+        // Apply over band pixels: bilinear sample of the smoothed per-channel surface.
         let index = gid.x;
         let band_pixels = params.band_rows * params.width;
         if (index >= band_pixels) {
@@ -135,20 +154,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let y0c = clamp_index(y0, i32(params.grid_h) - 1);
         let y1c = clamp_index(y0 + 1, i32(params.grid_h) - 1);
         let gw = i32(params.grid_w);
-        let s00 = surface[y0c * gw + x0c];
-        let s10 = surface[y0c * gw + x1c];
-        let s01 = surface[y1c * gw + x0c];
-        let s11 = surface[y1c * gw + x1c];
-        let s_raw = mix(mix(s00, s10, tx), mix(s01, s11, tx), ty);
-        let pix = params.band_row0 * params.width + local_x;
+        let b00 = 3u * (u32(y0c) * u32(gw) + u32(x0c));
+        let b10 = 3u * (u32(y0c) * u32(gw) + u32(x1c));
+        let b01 = 3u * (u32(y1c) * u32(gw) + u32(x0c));
+        let b11 = 3u * (u32(y1c) * u32(gw) + u32(x1c));
+        // Per-channel bilinear interpolation of the LP surface.
+        var s_r = mix(mix(surface[b00], surface[b10], tx), mix(surface[b01], surface[b11], tx), ty);
+        var s_g = mix(mix(surface[b00 + 1u], surface[b10 + 1u], tx), mix(surface[b01 + 1u], surface[b11 + 1u], tx), ty);
+        var s_b = mix(mix(surface[b00 + 2u], surface[b10 + 2u], tx), mix(surface[b01 + 2u], surface[b11 + 2u], tx), ty);
+        let pix = (params.band_row0 + local_y) * params.width + local_x;
         let m = mask[pix];
-        let src = pix * 4u;
+        // frames/output are band-sized buffers, so index them locally; the mask
+        // is full-frame, so index it absolutely.
+        let src = (local_y * params.width + local_x) * 4u;
         let k = params.reduction_k;
         let gf = params.gain_factor;
-        // Reduction + gain, gated by the sky mask (LP applies to sky, not ground).
-        var v0 = (frames[src] - s_raw * k * m) * (1.0 + (gf - 1.0) * m);
-        var v1 = (frames[src + 1] - s_raw * k * m) * (1.0 + (gf - 1.0) * m);
-        var v2 = (frames[src + 2] - s_raw * k * m) * (1.0 + (gf - 1.0) * m);
+        // Per-channel subtraction of the LP surface, gated by the sky mask.
+        // Per-channel (not luminance) avoids crushing low channels (e.g. red in a
+        // blue sky) and preserves stars, which sit well above the local surface.
+        var v0 = (frames[src] - s_r * k * m) * (1.0 + (gf - 1.0) * m);
+        var v1 = (frames[src + 1] - s_g * k * m) * (1.0 + (gf - 1.0) * m);
+        var v2 = (frames[src + 2] - s_b * k * m) * (1.0 + (gf - 1.0) * m);
         // Uniformity lifts sky luminance toward the sky mean (brightens dark zones).
         let lum = 0.2126 * v0 + 0.7152 * v1 + 0.0722 * v2;
         if (lum > 1e-4) {

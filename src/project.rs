@@ -91,9 +91,11 @@ pub struct ProjectFile {
     pub twilight_threshold: f32,
     pub stray_light: bool,
     pub stray_factor: f32,
+    pub trail_glow: f32,
     pub black: f32,
     pub white: f32,
     pub gamma: f32,
+    pub vignette: f32,
     pub wb_temp: f32,
     pub wb_tint: f32,
     pub lp: LpSettings,
@@ -121,9 +123,11 @@ impl Default for ProjectFile {
             twilight_threshold: 0.35,
             stray_light: false,
             stray_factor: 2.0,
+            trail_glow: 0.0,
             black: 0.0,
             white: 1.0,
             gamma: 1.0,
+            vignette: 0.0,
             wb_temp: 0.0,
             wb_tint: 0.0,
             lp: LpSettings::default(),
@@ -151,7 +155,7 @@ impl ProjectFile {
         }
         out.push_str("\n[stack]\n");
         out.push_str(&format!(
-            "stack_mode={}\nfreeze_ground={}\nground_horizon={}\nground_feather={}\nsigma={}\nflying_objects={}\nflying_sensitivity={}\nfill_gaps={}\ngap_size={}\nfading={}\nfading_method={}\ntwilight={}\ntwilight_threshold={}\nstray_light={}\nstray_factor={}\n",
+            "stack_mode={}\nfreeze_ground={}\nground_horizon={}\nground_feather={}\nsigma={}\nflying_objects={}\nflying_sensitivity={}\nfill_gaps={}\ngap_size={}\nfading={}\nfading_method={}\ntwilight={}\ntwilight_threshold={}\nstray_light={}\nstray_factor={}\ntrail_glow={}\n",
             match self.stack_mode {
                 StackMode::Sky => "sky",
                 StackMode::Trails => "trails",
@@ -170,11 +174,12 @@ impl ProjectFile {
             self.twilight_threshold,
             self.stray_light,
             self.stray_factor,
+            self.trail_glow,
         ));
         out.push_str("\n[develop]\n");
         out.push_str(&format!(
-            "black={}\nwhite={}\ngamma={}\nwb_temp={}\nwb_tint={}\nlp_reduction={}\nlp_gain={}\nlp_uniformity={}\nlp_advanced={}\nlp_density={}\nlp_adaptability={}\n",
-            self.black, self.white, self.gamma, self.wb_temp, self.wb_tint,
+            "black={}\nwhite={}\ngamma={}\nvignette={}\nwb_temp={}\nwb_tint={}\nlp_reduction={}\nlp_gain={}\nlp_uniformity={}\nlp_advanced={}\nlp_density={}\nlp_adaptability={}\n",
+            self.black, self.white, self.gamma, self.vignette, self.wb_temp, self.wb_tint,
             self.lp.reduction, self.lp.gain, self.lp.uniformity, self.lp.advanced, self.lp.density, self.lp.adaptability,
         ));
         out.push_str(&format!(
@@ -287,12 +292,14 @@ impl ProjectFile {
                     }
                     "stray_light" => project.stray_light = parse_bool(value, "stray_light", n)?,
                     "stray_factor" => project.stray_factor = parse_float(value, "stray_factor", n)?,
+                    "trail_glow" => project.trail_glow = parse_float(value, "trail_glow", n)?,
                     other => bail!("ajuste [stack] desconocido {other:?} (línea {n})"),
                 },
                 Section::Develop => match key {
                     "black" => project.black = parse_float(value, "black", n)?,
                     "white" => project.white = parse_float(value, "white", n)?,
                     "gamma" => project.gamma = parse_float(value, "gamma", n)?,
+                    "vignette" => project.vignette = parse_float(value, "vignette", n)?,
                     "wb_temp" => project.wb_temp = parse_float(value, "wb_temp", n)?,
                     "wb_tint" => project.wb_tint = parse_float(value, "wb_tint", n)?,
                     "lp_reduction" => project.lp.reduction = parse_float(value, "lp_reduction", n)?,

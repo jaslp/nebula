@@ -54,6 +54,7 @@ struct DevelopSettings {
     black: f32,
     white: f32,
     gamma: f32,
+    vignette: f32,
     wb_temp: f32,
     wb_tint: f32,
     lp: LpSettings,
@@ -117,9 +118,11 @@ struct NebulaApp {
     twilight_threshold: f32,
     stray_light: bool,
     stray_factor: f32,
+    trail_glow: f32,
     black: f32,
     white: f32,
     gamma: f32,
+    vignette: f32,
     wb_temp: f32,
     wb_tint: f32,
     lp: LpSettings,
@@ -207,9 +210,11 @@ impl NebulaApp {
             twilight_threshold: 0.35,
             stray_light: false,
             stray_factor: 2.0,
+            trail_glow: 0.0,
             black: 0.0,
             white: 1.0,
             gamma: 1.0,
+            vignette: 0.0,
             wb_temp: 0.0,
             wb_tint: 0.0,
             lp: LpSettings::default(),
@@ -283,6 +288,7 @@ impl NebulaApp {
             black: self.black,
             white: self.white,
             gamma: self.gamma,
+            vignette: self.vignette,
             wb_temp: self.wb_temp,
             wb_tint: self.wb_tint,
             lp: self.lp,
@@ -644,6 +650,16 @@ impl NebulaApp {
                         }
                     }
                 }
+                if self.stack_mode == StackMode::Trails && self.trail_glow > 0.0 {
+                    if let (Some(gpu), Some(base)) = (self.gpu.as_ref(), self.stacked.as_ref()) {
+                        match gpu.trail_glow(base, self.trail_glow, 4) {
+                            Ok(glowed) => self.stacked = Some(glowed),
+                            Err(error) => {
+                                self.status = format!("Error al aplicar resplandor: {error:#}")
+                            }
+                        }
+                    }
+                }
                 self.preview_source = None;
                 self.developed = None;
                 self.preview_developed = None;
@@ -725,12 +741,26 @@ impl NebulaApp {
         let (sender, receiver) = mpsc::channel();
         let source_revision = self.preview_source_revision;
         let settings = self.develop_settings();
-        let sky = self.sky_mask.pixels.clone();
+        // The preview source is a downscaled frame (<=1024px) while the sky mask
+        // is full-resolution. Passing the full-res mask to a preview-sized frame
+        // would hit the mask-length fallback (all pixels = 1) and darken the whole
+        // image, so resample the mask to the preview dimensions first.
+        let sky: Option<Vec<u8>> = if self.sky_mask.pixels.iter().any(|value| *value > 0) {
+            Some(masks::downsample_mask(
+                &self.sky_mask.pixels,
+                self.sky_mask.width,
+                self.sky_mask.height,
+                source.width,
+                source.height,
+            ))
+        } else {
+            None
+        };
         let worker = std::thread::Builder::new()
             .name("nebula-preview-develop".to_string())
             .spawn(move || {
                 let result =
-                    develop_preview_frame(&gpu, &source, settings, Some(&sky)).map(|frame| {
+                    develop_preview_frame(&gpu, &source, settings, sky.as_deref()).map(|frame| {
                         let histogram = image::luminance_histogram(&frame, 256);
                         (frame, histogram)
                     });
@@ -792,9 +822,11 @@ impl NebulaApp {
         self.twilight_threshold = 0.35;
         self.stray_light = false;
         self.stray_factor = 2.0;
+        self.trail_glow = 0.0;
         self.black = 0.0;
         self.white = 1.0;
         self.gamma = 1.0;
+        self.vignette = 0.0;
         self.wb_temp = 0.0;
         self.wb_tint = 0.0;
         self.lp = LpSettings::default();
@@ -871,9 +903,11 @@ impl NebulaApp {
         self.twilight_threshold = file.twilight_threshold;
         self.stray_light = file.stray_light;
         self.stray_factor = file.stray_factor;
+        self.trail_glow = file.trail_glow;
         self.black = file.black;
         self.white = file.white;
         self.gamma = file.gamma;
+        self.vignette = file.vignette;
         self.wb_temp = file.wb_temp;
         self.wb_tint = file.wb_tint;
         self.lp = file.lp;
@@ -952,9 +986,11 @@ impl NebulaApp {
             twilight_threshold: self.twilight_threshold,
             stray_light: self.stray_light,
             stray_factor: self.stray_factor,
+            trail_glow: self.trail_glow,
             black: self.black,
             white: self.white,
             gamma: self.gamma,
+            vignette: self.vignette,
             wb_temp: self.wb_temp,
             wb_tint: self.wb_tint,
             lp: self.lp,
@@ -1322,11 +1358,24 @@ impl eframe::App for NebulaApp {
         }
 
         let ctx = ui.ctx().clone();
-        let can_detect_sky = self.mask_preview_source.is_some()
-            && self.pending_sky_detection.is_none()
-            && self.pending_stack.is_none()
-            && self.pending_develop.is_none()
-            && self.mask_refine_due.is_none();
+        let sky_blocker = if self.mask_preview_source.is_none() {
+            Some("No hay imagen importada para detectar el cielo")
+        } else if self.pending_stack.is_some() {
+            Some("Apilado en curso")
+        } else if self.pending_develop.is_some() {
+            Some("Revelado en curso")
+        } else if self.pending_sky_detection.is_some() {
+            Some("Detección de cielo en curso")
+        } else if self.mask_refine_due.is_some() {
+            Some("Refinamiento de máscara pendiente")
+        } else {
+            None
+        };
+        let can_detect_sky = sky_blocker.is_none();
+        let sky_tooltip = match &sky_blocker {
+            Some(reason) => format!("Varita mágica · detectar cielo — deshabilitada: {reason}"),
+            None => "Varita mágica · detectar cielo".to_string(),
+        };
         let can_process = self.pending_develop.is_none();
 
         // ---- Barra de menú ----
@@ -1436,7 +1485,7 @@ impl eframe::App for NebulaApp {
                     if widgets::tool_button(
                         ui,
                         Icon::Wand,
-                        "Varita mágica · detectar cielo",
+                        &sky_tooltip,
                         false,
                         can_detect_sky,
                     )
@@ -1598,6 +1647,19 @@ impl eframe::App for NebulaApp {
                                         "Copia el vecino brillante más cercano dentro del radio para cerrar huecos dejados por voladores rechazados.",
                                     );
                                 }
+                                widgets::slider(
+                                    ui,
+                                    "Resplandor",
+                                    &mut self.trail_glow,
+                                    0.0..=1.0,
+                                    0.0,
+                                    2,
+                                    Track::Plain,
+                                );
+                                widgets::hint(
+                                    ui,
+                                    "Halo proporcional a la intensidad de las trazas; recupera la naturalidad perdida al segmentar.",
+                                );
                                 ui.checkbox(&mut self.fading, "Desvanecer trazas (fading)");
                                 if self.fading {
                                     let method = if self.fading_method == 1 { 1 } else { 0 };
@@ -1716,6 +1778,7 @@ impl eframe::App for NebulaApp {
                                 ButtonKind::Secondary,
                                 can_detect_sky,
                             )
+                            .on_hover_text(&sky_tooltip)
                             .clicked()
                             {
                                 self.start_sky_detection();
@@ -1939,6 +2002,16 @@ impl eframe::App for NebulaApp {
                                 Track::Plain,
                             )
                             .changed();
+                            reveal_changed |= widgets::slider(
+                                ui,
+                                "Viñeteo",
+                                &mut self.vignette,
+                                0.0..=1.0,
+                                0.0,
+                                2,
+                                Track::Plain,
+                            )
+                            .changed();
                             reveal_changed |= widgets::slider_step(
                                 ui,
                                 "Reducción LP",
@@ -2094,7 +2167,7 @@ impl eframe::App for NebulaApp {
                 let throttled = self.last_brush_position.is_some()
                     && self
                         .last_overlay_update
-                        .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(60));
+                        .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(20));
                 if !throttled && (self.mask_overlay_dirty || self.mask_overlay_texture.is_none()) {
                     let overlay = masks::overlay_image_preview(
                         f,
@@ -2268,7 +2341,7 @@ fn develop_base(
     } else {
         source
     };
-    gpu.develop(input, settings.black, settings.white, settings.gamma, gains)
+    gpu.develop(input, settings.black, settings.white, settings.gamma, gains, settings.vignette)
 }
 
 fn brush_settings_path() -> anyhow::Result<PathBuf> {
@@ -2379,7 +2452,7 @@ fn process_mask_pointer(
         return Ok(false);
     }
 
-    if response.dragged() {
+    if response.dragged() || response.clicked() {
         let Some(position) = response.interact_pointer_pos() else {
             *last_brush_position = None;
             return Ok(false);
@@ -2387,7 +2460,12 @@ fn process_mask_pointer(
         let Some(point) = image_point(response.rect, position, frame) else {
             return Ok(false);
         };
-        let previous = last_brush_position.unwrap_or(point);
+        // Drag paints a continuous stroke; a single click stamps one disk.
+        let previous = if response.dragged() {
+            last_brush_position.unwrap_or(point)
+        } else {
+            point
+        };
         let (radius, value) = match tool {
             BrushTool::Add => (settings.add_radius, u8::MAX),
             BrushTool::Erase => (settings.erase_radius, 0),

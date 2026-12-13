@@ -314,6 +314,9 @@ pub struct GpuContext {
     fill_pipeline: wgpu::ComputePipeline,
     stray_bind_layout: wgpu::BindGroupLayout,
     stray_pipeline: wgpu::ComputePipeline,
+    glow_bind_layout: wgpu::BindGroupLayout,
+    glow_pipeline_h: wgpu::ComputePipeline,
+    glow_pipeline_v: wgpu::ComputePipeline,
 }
 
 impl GpuContext {
@@ -347,6 +350,7 @@ impl GpuContext {
         let (lp_bind_layout, lp_pipeline) = create_lp_pipeline(&device);
         let (fill_bind_layout, fill_pipeline) = create_fill_pipeline(&device);
         let (stray_bind_layout, stray_pipeline) = create_stray_pipeline(&device);
+        let (glow_bind_layout, glow_pipeline_h, glow_pipeline_v) = create_glow_pipeline(&device);
 
         Ok(Some(Self {
             device,
@@ -360,6 +364,9 @@ impl GpuContext {
             fill_pipeline,
             stray_bind_layout,
             stray_pipeline,
+            glow_bind_layout,
+            glow_pipeline_h,
+            glow_pipeline_v,
         }))
     }
 
@@ -802,8 +809,9 @@ impl GpuContext {
         white: f32,
         gamma: f32,
         gains: [f32; 3],
+        vignette: f32,
     ) -> Result<Frame> {
-        self.develop_inner(frame, black, white, gamma, gains, None)
+        self.develop_inner(frame, black, white, gamma, gains, vignette, None)
     }
 
     fn develop_inner(
@@ -813,6 +821,7 @@ impl GpuContext {
         white: f32,
         gamma: f32,
         gains: [f32; 3],
+        vignette: f32,
         max_tile_pixels: Option<usize>,
     ) -> Result<Frame> {
         let width = frame.width;
@@ -856,6 +865,10 @@ impl GpuContext {
             gain_r: gains[0],
             gain_g: gains[1],
             gain_b: gains[2],
+            vignette,
+            img_width: frame.width,
+            img_height: frame.height,
+            start_pixel: 0,
         };
         let params_buf = self
             .device
@@ -910,6 +923,10 @@ impl GpuContext {
                 gain_r: gains[0],
                 gain_g: gains[1],
                 gain_b: gains[2],
+                vignette,
+                img_width: frame.width,
+                img_height: frame.height,
+                start_pixel: start_pixel as u32,
             };
             self.queue
                 .write_buffer(&params_buf, 0, bytemuck::cast_slice(&[tile_params]));
@@ -996,7 +1013,7 @@ impl GpuContext {
             .checked_mul(grid_h as usize)
             .context("block grid overflow")?;
         let grid_bytes = grid_floats
-            .checked_mul(std::mem::size_of::<f32>())
+            .checked_mul(3 * std::mem::size_of::<f32>())
             .context("grid size overflow")?;
         // Gain scales the reduction strength linearly (±100 -> 0..2x).
         // Reduction level (0..5 -> 0..1) subtracts the LP surface.
@@ -1008,8 +1025,12 @@ impl GpuContext {
         // Uniformity target: mean luminance of the sky (brightens dark sky zones).
         // Sky mask weights (1 = sky, 0 = ground); fallback: whole image as sky.
         let mask_weights: Vec<f32> = match sky_mask {
-            Some(m) if m.len() == pixel_count => m.iter().map(|&v| v as f32 / 255.0).collect(),
-            _ => vec![1.0; pixel_count],
+            Some(m) if m.len() == pixel_count => {
+                m.iter().map(|&v| v as f32 / 255.0).collect()
+            }
+            // No valid sky mask: skip LP instead of treating the whole frame as
+            // sky, which would darken everything and erase the photo.
+            _ => return Ok(frame.clone()),
         };
         let uniform_lum = sky_mean_luminance(frame, &mask_weights);
         let blur_radius = if settings.advanced {
@@ -1511,6 +1532,129 @@ impl GpuContext {
 
         Frame::new(width, height, output)
     }
+
+    /// Trail glow (Nebulb "Resplandor"): adds a halo proportional to trail
+    /// intensity via separable blur. `strength` 0..1 scales the halo; `radius`
+    /// is the blur kernel half-width in pixels.
+    pub fn trail_glow(&self, frame: &Frame, strength: f32, radius: u32) -> Result<Frame> {
+        anyhow::ensure!(frame.width > 0 && frame.height > 0, "empty frame");
+        anyhow::ensure!(strength.is_finite() && strength >= 0.0, "strength must be >= 0");
+        anyhow::ensure!(radius >= 1 && radius <= 32, "radius must be 1..=32");
+        if strength == 0.0 {
+            return Ok(frame.clone());
+        }
+        let width = frame.width;
+        let height = frame.height;
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .context("image dimensions overflow")?;
+        let frame_bytes = pixel_count
+            .checked_mul(4)
+            .and_then(|v| v.checked_mul(4))
+            .context("frame size overflow")?;
+
+        let input_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glow-input"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let temp_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glow-temp"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let output_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glow-output"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glow-staging"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&input_buf, 0, bytemuck::cast_slice(&frame.pixels));
+
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("glow-params"),
+                contents: bytemuck::cast_slice(&[TrailGlowParams {
+                    width,
+                    height,
+                    radius,
+                    strength,
+                }]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glow-bind-group"),
+            layout: &self.glow_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: temp_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: output_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("glow-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("glow-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.glow_pipeline_h);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(pixel_count.div_ceil(256) as u32, 1, 1);
+            pass.set_pipeline(&self.glow_pipeline_v);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(pixel_count.div_ceil(256) as u32, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output_buf, 0, &staging_buf, 0, frame_bytes as u64);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging_buf.slice(..(frame_bytes as u64));
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })?;
+        rx.recv().context("glow readback channel closed")??;
+        let data = slice
+            .get_mapped_range()
+            .context("failed to map glow output")?;
+        let mut output = vec![0.0f32; pixel_count * 4];
+        output.copy_from_slice(bytemuck::cast_slice::<u8, f32>(&data));
+        drop(data);
+        staging_buf.unmap();
+
+        Frame::new(width, height, output)
+    }
 }
 
 fn develop_tile_capacity(
@@ -1824,6 +1968,94 @@ fn create_stray_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu:
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct TrailGlowParams {
+    width: u32,
+    height: u32,
+    radius: u32,
+    strength: f32,
+}
+
+/// Trail glow: two pipelines over one layout (bindings 0..3). `blur_h` uses
+/// 0..2 (binding 3 is still provided in the bind group, unused); `blur_v_add`
+/// uses all four.
+fn create_glow_pipeline(
+    device: &wgpu::Device,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline, wgpu::ComputePipeline) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("trail-glow-shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/trail_glow.wgsl").into()),
+    });
+    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("trail-glow-bind-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("trail-glow-layout"),
+        bind_group_layouts: &[Some(&bind_layout)],
+        ..Default::default()
+    });
+    let pipeline_h = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("trail-glow-h"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("blur_h"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let pipeline_v = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("trail-glow-v"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("blur_v_add"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (bind_layout, pipeline_h, pipeline_v)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     num_frames: u32,
     sigma: f32,
@@ -1848,6 +2080,10 @@ struct DevelopParams {
     gain_r: f32,
     gain_g: f32,
     gain_b: f32,
+    vignette: f32,
+    img_width: u32,
+    img_height: u32,
+    start_pixel: u32,
 }
 
 #[repr(C)]
@@ -1891,16 +2127,63 @@ mod tests {
             0.5, 0.5, 0.5, 0.25, 0.5, 0.5, 0.5, 0.25, 0.5, 0.5, 0.5, 0.25,
         ];
         let frame = Frame::new(3, 1, pixels).unwrap();
-        let out = gpu.develop(&frame, 0.0, 1.0, 1.0, [2.0, 1.0, 1.0]).unwrap();
+        let out = gpu.develop(&frame, 0.0, 1.0, 1.0, [2.0, 1.0, 1.0], 0.0).unwrap();
         // R is doubled by the gain, then clamped to 1.0; G/B unchanged; alpha intact.
         assert!((out.pixels[0] - 1.0).abs() < 1e-5, "{:?}", out.pixels);
         assert!((out.pixels[1] - 0.5).abs() < 1e-5, "{:?}", out.pixels);
         assert!((out.pixels[2] - 0.5).abs() < 1e-5, "{:?}", out.pixels);
         assert!((out.pixels[3] - 0.25).abs() < 1e-5, "{:?}", out.pixels);
         let tiled = gpu
-            .develop_inner(&frame, 0.0, 1.0, 1.0, [2.0, 1.0, 1.0], Some(2))
+            .develop_inner(&frame, 0.0, 1.0, 1.0, [2.0, 1.0, 1.0], 0.0, Some(2))
             .unwrap();
         assert_eq!(out.pixels, tiled.pixels);
+    }
+
+    #[test]
+    fn gpu_develop_vignette_brightens_corners() {
+        let gpu = match GpuContext::new() {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) | Err(_) => return,
+        };
+        let [w, h] = [8usize, 8usize];
+        let mut pixels = vec![0.0f32; w * h * 4];
+        for i in (0..pixels.len()).step_by(4) {
+            pixels[i] = 0.5;
+            pixels[i + 1] = 0.5;
+            pixels[i + 2] = 0.5;
+            pixels[i + 3] = 1.0;
+        }
+        let frame = Frame::new(w as u32, h as u32, pixels).unwrap();
+        let plain = gpu.develop(&frame, 0.0, 1.0, 1.0, [1.0, 1.0, 1.0], 0.0).unwrap();
+        let vig = gpu.develop(&frame, 0.0, 1.0, 1.0, [1.0, 1.0, 1.0], 0.5).unwrap();
+        let corner = (0 * 8 + 0) * 4;
+        let center = (3 * 8 + 4) * 4;
+        assert!(vig.pixels[corner] > plain.pixels[corner] + 1e-4);
+        // center is barely affected (r2 small).
+        assert!((vig.pixels[center] - plain.pixels[center]).abs() < 0.05);
+    }
+
+    #[test]
+    fn gpu_trail_glow_spreads_bright_pixel() {
+        let gpu = match GpuContext::new() {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) | Err(_) => return,
+        };
+        let [w, h] = [8usize, 8usize];
+        let mut pixels = vec![0.0f32; w * h * 4];
+        for i in (0..pixels.len()).step_by(4) {
+            pixels[i + 3] = 1.0;
+        }
+        let center = (4 * 8 + 4) * 4;
+        pixels[center] = 1.0;
+        pixels[center + 1] = 1.0;
+        pixels[center + 2] = 1.0;
+        let frame = Frame::new(w as u32, h as u32, pixels).unwrap();
+        let out = gpu.trail_glow(&frame, 1.0, 2).unwrap();
+        let neighbor = (4 * 8 + 5) * 4;
+        assert!(out.pixels[neighbor] > 0.01, "{:?}", out.pixels);
+        assert!(out.pixels[0] < 0.01);
+        assert!((out.pixels[3] - 1.0).abs() < 1e-5);
     }
 
     #[test]
@@ -2217,12 +2500,13 @@ mod tests {
                 return;
             }
         };
-        // Uniform background 0.2 with full coverage; reduction 5 removes it fully.
+        // Uniform background 0.2 with full sky coverage; reduction 5 removes it fully.
         let mut pixels = vec![0.2; 32 * 32 * 4];
         for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel[3] = 1.0;
         }
         let frame = Frame::new(32, 32, pixels).unwrap();
+        let full_mask = vec![255u8; 32 * 32];
         let out = gpu
             .reduce_light_pollution(
                 &frame,
@@ -2230,7 +2514,7 @@ mod tests {
                     reduction: 5.0,
                     ..Default::default()
                 },
-                None,
+                Some(&full_mask),
             )
             .unwrap();
         assert!(
@@ -2251,5 +2535,76 @@ mod tests {
             )
             .unwrap();
         assert_eq!(zero.pixels, frame.pixels);
+    }
+
+    /// Runs the real pipeline (load -> sky detection -> LP) on a user photo when
+    /// NEBULA_LP_PHOTO is set, verifying the photo is not erased by LP.
+    #[test]
+    fn lp_real_photo_not_erased() {
+        let path = match std::env::var("NEBULA_LP_PHOTO") {
+            Ok(p) => std::path::PathBuf::from(p),
+            Err(_) => {
+                eprintln!("skip lp_real_photo_not_erased: NEBULA_LP_PHOTO not set");
+                return;
+            }
+        };
+        let gpu = match GpuContext::new() {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) => {
+                eprintln!("skip lp_real_photo_not_erased: no gpu adapter");
+                return;
+            }
+            Err(error) => {
+                eprintln!("skip lp_real_photo_not_erased: gpu error {error:#}");
+                return;
+            }
+        };
+        let frame = match crate::image::load_frame(&path) {
+            Ok(f) => f,
+            Err(error) => {
+                eprintln!("load failed: {error:#}");
+                return;
+            }
+        };
+        let preview = match crate::image::frame_to_linear_preview(&frame, 1024) {
+            Ok(p) => p,
+            Err(error) => {
+                eprintln!("preview failed: {error:#}");
+                return;
+            }
+        };
+        let mask = match crate::masks::detect_sky_mask(&preview, preview.width, preview.height) {
+            Ok(m) => m,
+            Err(error) => {
+                eprintln!("sky detection failed: {error:#}");
+                return;
+            }
+        };
+        let sky_frac = mask.iter().filter(|&&v| v > 128).count() as f32 / mask.len() as f32;
+        let mean_lum = |f: &Frame| -> f32 {
+            f.pixels
+                .iter()
+                .step_by(4)
+                .map(|r| *r)
+                .sum::<f32>()
+                / (f.pixels.len() / 4).max(1) as f32
+        };
+        let before = mean_lum(&preview);
+        let settings = LpSettings {
+            reduction: 2.0,
+            ..Default::default()
+        };
+        let out = gpu
+            .reduce_light_pollution(&preview, &settings, Some(&mask))
+            .expect("lp apply");
+        let after = mean_lum(&out);
+        eprintln!(
+            "sky coverage {:.2}, mean lum before {:.4} after {:.4}",
+            sky_frac, before, after
+        );
+        assert!(
+            after > 0.001,
+            "photo erased by LP: mean lum {after}"
+        );
     }
 }
