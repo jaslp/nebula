@@ -81,6 +81,8 @@ struct NebulaApp {
     sigma: f32,
     flying_objects: bool,
     flying_sensitivity: f32,
+    fill_gaps: bool,
+    gap_size: f32,
     black: f32,
     white: f32,
     gamma: f32,
@@ -163,6 +165,8 @@ impl NebulaApp {
             sigma: 2.5,
             flying_objects: false,
             flying_sensitivity: 2.0,
+            fill_gaps: false,
+            gap_size: 4.0,
             black: 0.0,
             white: 1.0,
             gamma: 1.0,
@@ -554,6 +558,19 @@ impl NebulaApp {
                 } else {
                     Some(flying.mask)
                 };
+                if self.stack_mode == StackMode::Trails && self.fill_gaps {
+                    if let (Some(gpu), Some(mask)) = (self.gpu.as_ref(), self.flying_mask.as_ref())
+                    {
+                        if let Some(base) = self.stacked.as_ref() {
+                            match gpu.fill_gaps(base, mask, self.gap_size as u32) {
+                                Ok(filled) => self.stacked = Some(filled),
+                                Err(error) => {
+                                    self.status = format!("Error al rellenar huecos: {error:#}")
+                                }
+                            }
+                        }
+                    }
+                }
                 self.preview_source = None;
                 self.developed = None;
                 self.preview_developed = None;
@@ -687,6 +704,8 @@ impl NebulaApp {
         self.sigma = 2.5;
         self.flying_objects = false;
         self.flying_sensitivity = 2.0;
+        self.fill_gaps = false;
+        self.gap_size = 4.0;
         self.black = 0.0;
         self.white = 1.0;
         self.gamma = 1.0;
@@ -758,6 +777,8 @@ impl NebulaApp {
         self.sigma = file.sigma;
         self.flying_objects = file.flying_objects;
         self.flying_sensitivity = file.flying_sensitivity;
+        self.fill_gaps = file.fill_gaps;
+        self.gap_size = file.gap_size;
         self.black = file.black;
         self.white = file.white;
         self.gamma = file.gamma;
@@ -831,6 +852,8 @@ impl NebulaApp {
             sigma: self.sigma,
             flying_objects: self.flying_objects,
             flying_sensitivity: self.flying_sensitivity,
+            fill_gaps: self.fill_gaps,
+            gap_size: self.gap_size,
             black: self.black,
             white: self.white,
             gamma: self.gamma,
@@ -1459,6 +1482,24 @@ impl eframe::App for NebulaApp {
                                     ui,
                                     "Descarta transientes brillantes (meteoros, satélites, aviones) que no están alineados con las estrellas.",
                                 );
+                            }
+                            if self.stack_mode == StackMode::Trails {
+                                ui.checkbox(&mut self.fill_gaps, "Rellenar huecos de voladores (trazas)");
+                                if self.fill_gaps {
+                                    widgets::slider(
+                                        ui,
+                                        "Tamaño de hueco",
+                                        &mut self.gap_size,
+                                        1.0..=4.0,
+                                        4.0,
+                                        0,
+                                        Track::Plain,
+                                    );
+                                    widgets::hint(
+                                        ui,
+                                        "Copia el vecino brillante más cercano dentro del radio para cerrar huecos dejados por voladores rechazados.",
+                                    );
+                                }
                             }
                             ui.checkbox(&mut self.freeze_ground, "Congelar suelo desde la primera toma");
                             if self.freeze_ground {

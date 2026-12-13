@@ -214,6 +214,8 @@ pub struct GpuContext {
     develop_pipeline: wgpu::ComputePipeline,
     lp_bind_layout: wgpu::BindGroupLayout,
     lp_pipeline: wgpu::ComputePipeline,
+    fill_bind_layout: wgpu::BindGroupLayout,
+    fill_pipeline: wgpu::ComputePipeline,
 }
 
 impl GpuContext {
@@ -245,6 +247,7 @@ impl GpuContext {
         .context("failed to request GPU device")?;
         let (develop_bind_layout, develop_pipeline) = create_develop_pipeline(&device);
         let (lp_bind_layout, lp_pipeline) = create_lp_pipeline(&device);
+        let (fill_bind_layout, fill_pipeline) = create_fill_pipeline(&device);
 
         Ok(Some(Self {
             device,
@@ -254,6 +257,8 @@ impl GpuContext {
             develop_pipeline,
             lp_bind_layout,
             lp_pipeline,
+            fill_bind_layout,
+            fill_pipeline,
         }))
     }
 
@@ -1121,6 +1126,129 @@ impl GpuContext {
 
         Frame::new(width, height, output)
     }
+
+    /// Fill flying-object gaps in a trail frame (Nebulb FillGaps/GapSize, inferred).
+    /// Rejected pixels (mask >= 200) copy the nearest bright non-rejected neighbor
+    /// within `gap_size` pixels; everything else is copied unchanged.
+    pub fn fill_gaps(&self, frame: &Frame, mask: &[u32], gap_size: u32) -> Result<Frame> {
+        anyhow::ensure!(frame.width > 0 && frame.height > 0, "empty frame");
+        anyhow::ensure!(
+            mask.len() == (frame.width as usize) * (frame.height as usize),
+            "mask size mismatch"
+        );
+        anyhow::ensure!((1..=4).contains(&gap_size), "gap_size must be 1..=4");
+        let width = frame.width;
+        let height = frame.height;
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .context("image dimensions overflow")?;
+        let frame_bytes = pixel_count
+            .checked_mul(4)
+            .and_then(|v| v.checked_mul(4))
+            .context("frame size overflow")?;
+        let mask_bytes = pixel_count.checked_mul(4).context("mask size overflow")?;
+
+        let input_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fill-input"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mask_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fill-mask"),
+            size: mask_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let output_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fill-output"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fill-staging"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&input_buf, 0, bytemuck::cast_slice(&frame.pixels));
+        self.queue
+            .write_buffer(&mask_buf, 0, bytemuck::cast_slice(mask));
+
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fill-params"),
+                contents: bytemuck::cast_slice(&[FillParams {
+                    width,
+                    height,
+                    gap_size,
+                    _pad: 0,
+                }]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fill-bind-group"),
+            layout: &self.fill_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: mask_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fill-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fill-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.fill_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(pixel_count.div_ceil(256) as u32, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output_buf, 0, &staging_buf, 0, frame_bytes as u64);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging_buf.slice(..(frame_bytes as u64));
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })?;
+        rx.recv().context("fill readback channel closed")??;
+        let data = slice
+            .get_mapped_range()
+            .context("failed to map fill output")?;
+        let mut output = vec![0.0f32; pixel_count * 4];
+        output.copy_from_slice(bytemuck::cast_slice::<u8, f32>(&data));
+        drop(data);
+        staging_buf.unmap();
+
+        Frame::new(width, height, output)
+    }
 }
 
 fn develop_tile_capacity(
@@ -1283,6 +1411,82 @@ fn create_lp_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Co
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct FillParams {
+    width: u32,
+    height: u32,
+    gap_size: u32,
+    _pad: u32,
+}
+
+fn create_fill_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("fill-shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/fillgaps.wgsl").into()),
+    });
+    let storage_rw = || wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only: false },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("fill-bind-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: storage_rw(),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("fill-layout"),
+        bind_group_layouts: &[Some(&bind_layout)],
+        ..Default::default()
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("fill-pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (bind_layout, pipeline)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     num_frames: u32,
     sigma: f32,
@@ -1357,6 +1561,40 @@ mod tests {
             .develop_inner(&frame, 0.0, 1.0, 1.0, [2.0, 1.0, 1.0], Some(2))
             .unwrap();
         assert_eq!(out.pixels, tiled.pixels);
+    }
+
+    #[test]
+    fn gpu_fill_gaps_closes_rejected_gap() {
+        let gpu = match GpuContext::new() {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) => {
+                eprintln!("Skipping GPU fill test: no adapter available");
+                return;
+            }
+            Err(error) => {
+                eprintln!("Skipping GPU fill test: {error:#}");
+                return;
+            }
+        };
+        let mut pixels = vec![0.1f32; 16 * 16 * 4];
+        for p in pixels.as_chunks_mut::<4>().0 {
+            p[3] = 1.0;
+        }
+        // Bright neighbor at (1, 0).
+        let nb = (0 * 16 + 1) as usize * 4;
+        pixels[nb..nb + 4].copy_from_slice(&[0.9, 0.9, 0.9, 1.0]);
+        let frame = Frame::new(16, 16, pixels).unwrap();
+        let mut mask = vec![0u32; 16 * 16];
+        mask[0] = 255; // rejected pixel at (0, 0)
+        let out = gpu.fill_gaps(&frame, &mask, 4).unwrap();
+        assert!(
+            (out.pixels[0] - 0.9).abs() < 1e-5,
+            "gap not filled: {:?}",
+            out.pixels[0]
+        );
+        // Bright neighbor (1,0) unchanged; dark non-rejected pixel (2,0) unchanged.
+        assert!((out.pixels[4] - 0.9).abs() < 1e-5);
+        assert!((out.pixels[8] - 0.1).abs() < 1e-5);
     }
 
     #[test]

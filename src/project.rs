@@ -82,6 +82,8 @@ pub struct ProjectFile {
     pub sigma: f32,
     pub flying_objects: bool,
     pub flying_sensitivity: f32,
+    pub fill_gaps: bool,
+    pub gap_size: f32,
     pub black: f32,
     pub white: f32,
     pub gamma: f32,
@@ -104,6 +106,8 @@ impl Default for ProjectFile {
             sigma: 2.5,
             flying_objects: false,
             flying_sensitivity: 2.0,
+            fill_gaps: false,
+            gap_size: 4.0,
             black: 0.0,
             white: 1.0,
             gamma: 1.0,
@@ -134,7 +138,7 @@ impl ProjectFile {
         }
         out.push_str("\n[stack]\n");
         out.push_str(&format!(
-            "stack_mode={}\nfreeze_ground={}\nground_horizon={}\nground_feather={}\nsigma={}\nflying_objects={}\nflying_sensitivity={}\n",
+            "stack_mode={}\nfreeze_ground={}\nground_horizon={}\nground_feather={}\nsigma={}\nflying_objects={}\nflying_sensitivity={}\nfill_gaps={}\ngap_size={}\n",
             match self.stack_mode {
                 StackMode::Sky => "sky",
                 StackMode::Trails => "trails",
@@ -145,6 +149,8 @@ impl ProjectFile {
             self.sigma,
             self.flying_objects,
             self.flying_sensitivity,
+            self.fill_gaps,
+            self.gap_size,
         ));
         out.push_str("\n[develop]\n");
         out.push_str(&format!(
@@ -249,6 +255,8 @@ impl ProjectFile {
                     "flying_sensitivity" => {
                         project.flying_sensitivity = parse_float(value, "flying_sensitivity", n)?
                     }
+                    "fill_gaps" => project.fill_gaps = parse_bool(value, "fill_gaps", n)?,
+                    "gap_size" => project.gap_size = parse_float(value, "gap_size", n)?,
                     other => bail!("ajuste [stack] desconocido {other:?} (línea {n})"),
                 },
                 Section::Develop => match key {
