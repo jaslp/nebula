@@ -306,6 +306,22 @@ pub fn slider(
     decimals: usize,
     track: Track,
 ) -> Response {
+    let step = 10f32.powi(-(decimals as i32));
+    slider_step(ui, label, value, range, default, step, decimals, track)
+}
+
+/// Deslizador con paso explícito (Nebulb: Reducción 0.02, Densidad 25, etc.).
+/// `decimals` controla solo el formato mostrado; `step` controla el granulado.
+pub fn slider_step(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    default: f32,
+    step: f32,
+    decimals: usize,
+    track: Track,
+) -> Response {
     let (min, max) = (*range.start(), *range.end());
     let (rect, mut response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click_and_drag());
@@ -317,9 +333,9 @@ pub fn slider(
         && let Some(pos) = response.interact_pointer_pos()
     {
         let t = ((pos.x - rail_l) / (rail_r - rail_l)).clamp(0.0, 1.0);
-        let step = 10f32.powi(-(decimals as i32));
-        let v = ((min + t * (max - min)) / step).round() * step;
-        let v = v.clamp(min, max);
+        let raw = min + t * (max - min);
+        let snapped = (raw / step).round() * step;
+        let v = snapped.clamp(min, max);
         if (v - *value).abs() > f32::EPSILON {
             *value = v;
             response.mark_changed();

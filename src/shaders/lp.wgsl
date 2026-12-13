@@ -22,6 +22,7 @@ struct LpParams {
     band_rows: u32,
     uniformity: f32,
     uniform_lum: f32,
+    gain_factor: f32,
 }
 
 @group(0) @binding(0) var<storage, read> frames: array<f32>;
@@ -143,8 +144,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let src = (params.band_row0 * params.width + local_x) * 4u;
         let k = params.reduction_k;
+        let gf = params.gain_factor;
         for (var c = 0u; c < 3u; c++) {
-            let v = frames[src + c] - s * k;
+            let v = (frames[src + c] - s * k) * gf;
             output[src + c] = max(v, 0.0);
         }
         output[src + 3u] = frames[src + 3u];

@@ -969,7 +969,10 @@ impl GpuContext {
             .checked_mul(std::mem::size_of::<f32>())
             .context("grid size overflow")?;
         // Gain scales the reduction strength linearly (±100 -> 0..2x).
-        let reduction_k = ((settings.reduction / 5.0) * (1.0 + settings.gain / 100.0)).max(0.0);
+        // Reduction level (0..5 -> 0..1) subtracts the LP surface.
+        let reduction_k = (settings.reduction / 5.0).max(0.0);
+        // Gain brightens/darkens the sky after reduction (Nebulb: like exposure).
+        let gain_factor = (1.0 + settings.gain / 100.0).max(0.0);
         // Uniformity blends the adaptive surface toward the global mean luminance.
         let uniformity = (settings.uniformity / 100.0).clamp(0.0, 1.0);
         let uniform_lum = frame_mean_luminance(frame);
@@ -1042,6 +1045,7 @@ impl GpuContext {
                     band_rows: band_rows as u32,
                     uniformity,
                     uniform_lum,
+                    gain_factor,
                 }]),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
@@ -1102,6 +1106,7 @@ impl GpuContext {
                 band_rows: rows as u32,
                 uniformity,
                 uniform_lum,
+                gain_factor,
             };
             self.queue
                 .write_buffer(&params_buf, 0, bytemuck::cast_slice(&[p]));
@@ -1139,6 +1144,7 @@ impl GpuContext {
                 band_rows: 0,
                 uniformity,
                 uniform_lum,
+                gain_factor,
             };
             self.queue
                 .write_buffer(&params_buf, 0, bytemuck::cast_slice(&[p]));
@@ -1186,6 +1192,7 @@ impl GpuContext {
                 band_rows: rows as u32,
                 uniformity,
                 uniform_lum,
+                gain_factor,
             };
             self.queue
                 .write_buffer(&params_buf, 0, bytemuck::cast_slice(&[p]));
@@ -1800,6 +1807,7 @@ struct LpParams {
     band_rows: u32,
     uniformity: f32,
     uniform_lum: f32,
+    gain_factor: f32,
 }
 
 #[cfg(test)]

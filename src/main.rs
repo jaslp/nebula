@@ -1932,32 +1932,35 @@ impl eframe::App for NebulaApp {
                                 Track::Plain,
                             )
                             .changed();
-                            reveal_changed |= widgets::slider(
+                            reveal_changed |= widgets::slider_step(
                                 ui,
                                 "Reducción LP",
                                 &mut self.lp.reduction,
                                 0.0..=5.0,
                                 0.0,
+                                0.02,
                                 2,
                                 Track::Plain,
                             )
                             .changed();
-                            reveal_changed |= widgets::slider(
+                            reveal_changed |= widgets::slider_step(
                                 ui,
                                 "Ganancia LP",
                                 &mut self.lp.gain,
                                 -100.0..=100.0,
                                 0.0,
+                                1.0,
                                 0,
                                 Track::Plain,
                             )
                             .changed();
-                            reveal_changed |= widgets::slider(
+                            reveal_changed |= widgets::slider_step(
                                 ui,
                                 "Uniformidad LP",
                                 &mut self.lp.uniformity,
                                 0.0..=100.0,
                                 0.0,
+                                1.0,
                                 0,
                                 Track::Plain,
                             )
@@ -1972,21 +1975,23 @@ impl eframe::App for NebulaApp {
                                 reveal_changed = true;
                             }
                             if self.lp.advanced {
-                                reveal_changed |= widgets::slider(
+                                reveal_changed |= widgets::slider_step(
                                     ui,
                                     "Densidad",
                                     &mut self.lp.density,
                                     0.0..=100.0,
                                     0.0,
+                                    25.0,
                                     0,
                                     Track::Plain,
                                 )
                                 .changed();
-                                reveal_changed |= widgets::slider(
+                                reveal_changed |= widgets::slider_step(
                                     ui,
                                     "Adaptabilidad",
                                     &mut self.lp.adaptability,
                                     1.0..=5.0,
+                                    1.0,
                                     1.0,
                                     0,
                                     Track::Plain,
