@@ -695,7 +695,12 @@ impl NebulaApp {
             self.status = "Importa una imagen o apila varias antes de revelar".to_string();
             return;
         };
-        match develop_frame(gpu, source, self.develop_settings()) {
+        match develop_frame(
+            gpu,
+            source,
+            self.develop_settings(),
+            Some(&self.sky_mask.pixels),
+        ) {
             Ok(f) => {
                 self.histogram = image::luminance_histogram(&f, 256);
                 self.developed = Some(f);
@@ -720,13 +725,15 @@ impl NebulaApp {
         let (sender, receiver) = mpsc::channel();
         let source_revision = self.preview_source_revision;
         let settings = self.develop_settings();
+        let sky = self.sky_mask.pixels.clone();
         let worker = std::thread::Builder::new()
             .name("nebula-preview-develop".to_string())
             .spawn(move || {
-                let result = develop_preview_frame(&gpu, &source, settings).map(|frame| {
-                    let histogram = image::luminance_histogram(&frame, 256);
-                    (frame, histogram)
-                });
+                let result =
+                    develop_preview_frame(&gpu, &source, settings, Some(&sky)).map(|frame| {
+                        let histogram = image::luminance_histogram(&frame, 256);
+                        (frame, histogram)
+                    });
                 let _ = sender.send(result);
             });
         match worker {
@@ -2221,8 +2228,9 @@ fn develop_frame(
     gpu: &GpuContext,
     source: &Frame,
     settings: DevelopSettings,
+    sky_mask: Option<&[u8]>,
 ) -> anyhow::Result<Frame> {
-    let mut frame = develop_base(gpu, source, settings)?;
+    let mut frame = develop_base(gpu, source, settings, sky_mask)?;
     tone::apply_develop_adjustments(&mut frame, settings.tone);
     Ok(frame)
 }
@@ -2231,8 +2239,9 @@ fn develop_preview_frame(
     gpu: &GpuContext,
     source: &Frame,
     settings: DevelopSettings,
+    sky_mask: Option<&[u8]>,
 ) -> anyhow::Result<Frame> {
-    let mut frame = develop_base(gpu, source, settings)?;
+    let mut frame = develop_base(gpu, source, settings, sky_mask)?;
     tone::apply_develop_preview_adjustments(&mut frame, settings.tone);
     Ok(frame)
 }
@@ -2241,6 +2250,7 @@ fn develop_base(
     gpu: &GpuContext,
     source: &Frame,
     settings: DevelopSettings,
+    sky_mask: Option<&[u8]>,
 ) -> anyhow::Result<Frame> {
     let gains = wb_gains::wb_gains(
         &wb_gains::SRGB_D65_MATRIX,
@@ -2253,7 +2263,7 @@ fn develop_base(
     .unwrap_or([1.0, 1.0, 1.0]);
     let lp_frame;
     let input = if settings.lp.reduction > 0.0 {
-        lp_frame = gpu.reduce_light_pollution(source, &settings.lp)?;
+        lp_frame = gpu.reduce_light_pollution(source, &settings.lp, sky_mask)?;
         &lp_frame
     } else {
         source

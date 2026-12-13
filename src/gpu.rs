@@ -276,7 +276,32 @@ fn frame_mean_luminance(frame: &Frame) -> f32 {
     sum / count as f32
 }
 
-/// GPU context holding the device, queue and compute pipelines.
+/// Mean luminance over sky pixels (mask > 0.5), subsampled.
+fn sky_mean_luminance(frame: &Frame, mask: &[f32]) -> f32 {
+    let pixel_count = (frame.width as usize) * (frame.height as usize);
+    if pixel_count == 0 || mask.len() != pixel_count {
+        return 0.0;
+    }
+    let target = 4096.min(pixel_count);
+    let stride = (pixel_count / target).max(1);
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    let mut idx = 0usize;
+    while idx < pixel_count {
+        if mask[idx] > 0.5 {
+            let base = idx * 4;
+            sum += 0.2126 * frame.pixels[base]
+                + 0.7152 * frame.pixels[base + 1]
+                + 0.0722 * frame.pixels[base + 2];
+            count += 1;
+        }
+        idx += stride;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    sum / count as f32
+}
 pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -937,7 +962,12 @@ impl GpuContext {
     /// Light-pollution reduction: estimate a smooth background surface over the
     /// frame and subtract it scaled by `reduction` (0..5, Nebulb `GetLightPollutionReductionMax`).
     /// Runs entirely on the GPU in banded passes; alpha (coverage) is left intact.
-    pub fn reduce_light_pollution(&self, frame: &Frame, settings: &LpSettings) -> Result<Frame> {
+    pub fn reduce_light_pollution(
+        &self,
+        frame: &Frame,
+        settings: &LpSettings,
+        sky_mask: Option<&[u8]>,
+    ) -> Result<Frame> {
         anyhow::ensure!(
             settings.reduction.is_finite() && (0.0..=5.0).contains(&settings.reduction),
             "reduction must be in 0..=5"
@@ -973,9 +1003,15 @@ impl GpuContext {
         let reduction_k = (settings.reduction / 5.0).max(0.0);
         // Gain brightens/darkens the sky after reduction (Nebulb: like exposure).
         let gain_factor = (1.0 + settings.gain / 100.0).max(0.0);
-        // Uniformity blends the adaptive surface toward the global mean luminance.
+        // Uniformity blends sky luminance toward the sky mean (0..1).
         let uniformity = (settings.uniformity / 100.0).clamp(0.0, 1.0);
-        let uniform_lum = frame_mean_luminance(frame);
+        // Uniformity target: mean luminance of the sky (brightens dark sky zones).
+        // Sky mask weights (1 = sky, 0 = ground); fallback: whole image as sky.
+        let mask_weights: Vec<f32> = match sky_mask {
+            Some(m) if m.len() == pixel_count => m.iter().map(|&v| v as f32 / 255.0).collect(),
+            _ => vec![1.0; pixel_count],
+        };
+        let uniform_lum = sky_mean_luminance(frame, &mask_weights);
         let blur_radius = if settings.advanced {
             (settings.adaptability as u32 * 4).clamp(1, 64)
         } else {
@@ -1027,6 +1063,14 @@ impl GpuContext {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let mask_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lp-mask"),
+            size: (pixel_count * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&mask_buf, 0, bytemuck::cast_slice(&mask_weights));
 
         let params_buf = self
             .device
@@ -1077,6 +1121,10 @@ impl GpuContext {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: output_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: mask_buf.as_entire_binding(),
                 },
             ],
         });
@@ -1603,6 +1651,16 @@ fn create_lp_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Co
                 binding: 5,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: storage_rw(),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
                 count: None,
             },
         ],
@@ -2172,6 +2230,7 @@ mod tests {
                     reduction: 5.0,
                     ..Default::default()
                 },
+                None,
             )
             .unwrap();
         assert!(
@@ -2188,6 +2247,7 @@ mod tests {
                     reduction: 0.0,
                     ..Default::default()
                 },
+                None,
             )
             .unwrap();
         assert_eq!(zero.pixels, frame.pixels);

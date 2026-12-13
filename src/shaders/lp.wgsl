@@ -31,6 +31,7 @@ struct LpParams {
 @group(0) @binding(3) var<storage, read_write> surface: array<f32>;
 @group(0) @binding(4) var<uniform> params: LpParams;
 @group(0) @binding(5) var<storage, read_write> output: array<f32>;
+@group(0) @binding(6) var<storage, read> mask: array<f32>;
 
 fn luminance(color: vec4<f32>) -> f32 {
     return 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
@@ -139,16 +140,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let s01 = surface[y1c * gw + x0c];
         let s11 = surface[y1c * gw + x1c];
         let s_raw = mix(mix(s00, s10, tx), mix(s01, s11, tx), ty);
-        // Uniformity blends the adaptive surface toward the global mean.
-        let s = mix(s_raw, params.uniform_lum, params.uniformity);
-
-        let src = (params.band_row0 * params.width + local_x) * 4u;
+        let pix = params.band_row0 * params.width + local_x;
+        let m = mask[pix];
+        let src = pix * 4u;
         let k = params.reduction_k;
         let gf = params.gain_factor;
-        for (var c = 0u; c < 3u; c++) {
-            let v = (frames[src + c] - s * k) * gf;
-            output[src + c] = max(v, 0.0);
+        // Reduction + gain, gated by the sky mask (LP applies to sky, not ground).
+        var v0 = (frames[src] - s_raw * k * m) * (1.0 + (gf - 1.0) * m);
+        var v1 = (frames[src + 1] - s_raw * k * m) * (1.0 + (gf - 1.0) * m);
+        var v2 = (frames[src + 2] - s_raw * k * m) * (1.0 + (gf - 1.0) * m);
+        // Uniformity lifts sky luminance toward the sky mean (brightens dark zones).
+        let lum = 0.2126 * v0 + 0.7152 * v1 + 0.0722 * v2;
+        if (lum > 1e-4) {
+            let scale = 1.0 + (params.uniform_lum / lum - 1.0) * params.uniformity * m;
+            v0 *= scale;
+            v1 *= scale;
+            v2 *= scale;
         }
+        output[src] = max(v0, 0.0);
+        output[src + 1] = max(v1, 0.0);
+        output[src + 2] = max(v2, 0.0);
         output[src + 3u] = frames[src + 3u];
         return;
     }
