@@ -257,6 +257,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum = vec4<f32>(0.0);
     var kept_count = 0u;
     var flying_removed = 0u;
+    var bright_count = 0u;
+    var brightest_idx = 0u;
+    var brightest_lum = 0.0;
     for (var i = 0u; i < params.num_frames; i++) {
         if (!is_valid(i, pixel_index)) {
             continue;
@@ -271,6 +274,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sample_luminance = luminance(color);
         if (flying_on && sample_luminance > flying_threshold) {
             flying_removed++;
+            bright_count++;
+            if (sample_luminance > brightest_lum) {
+                brightest_lum = sample_luminance;
+                brightest_idx = i;
+            }
             continue;
         }
         if (!can_clip || (sample_luminance >= clip_low && sample_luminance <= clip_high)) {
@@ -281,6 +289,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (flying_on && flying_removed > 0u) {
         atomicAdd(&flying_counter[0], 1u);
+        // Heuristic classification: persistent -> satellite; single-frame
+        // elongated -> meteor; single-frame isolated -> ghost.
+        var elongated = false;
+        let fbase = brightest_idx * frame_stride;
+        if (pixel_index >= 1u && pixel_index + 1u < params.tile_pixels) {
+            let l = frames[fbase + (pixel_index - 1u) * 4u];
+            let r = frames[fbase + (pixel_index + 1u) * 4u];
+            if (l > flying_threshold || r > flying_threshold) {
+                elongated = true;
+            }
+        }
+        if (bright_count >= 2u) {
+            atomicAdd(&flying_counter[2], 1u); // satellite
+        } else if (elongated) {
+            atomicAdd(&flying_counter[1], 1u); // meteor
+        } else {
+            atomicAdd(&flying_counter[3], 1u); // ghost
+        }
     }
     let all_flying = flying_on && valid_count > 0u && flying_removed == valid_count;
     if (all_flying) {
