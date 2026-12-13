@@ -8,6 +8,7 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
+use crate::gpu::LpSettings;
 use crate::masks::MaskLayer;
 use crate::stacking::StackMode;
 use crate::tone::DevelopAdjustments;
@@ -95,7 +96,7 @@ pub struct ProjectFile {
     pub gamma: f32,
     pub wb_temp: f32,
     pub wb_tint: f32,
-    pub light_pollution: f32,
+    pub lp: LpSettings,
     pub tone: DevelopAdjustments,
     pub sky_mask: Option<MaskSave>,
     pub horizon_mask: Option<MaskSave>,
@@ -125,7 +126,7 @@ impl Default for ProjectFile {
             gamma: 1.0,
             wb_temp: 0.0,
             wb_tint: 0.0,
-            light_pollution: 0.0,
+            lp: LpSettings::default(),
             tone: DevelopAdjustments::default(),
             sky_mask: None,
             horizon_mask: None,
@@ -172,8 +173,9 @@ impl ProjectFile {
         ));
         out.push_str("\n[develop]\n");
         out.push_str(&format!(
-            "black={}\nwhite={}\ngamma={}\nwb_temp={}\nwb_tint={}\nlight_pollution={}\n",
-            self.black, self.white, self.gamma, self.wb_temp, self.wb_tint, self.light_pollution,
+            "black={}\nwhite={}\ngamma={}\nwb_temp={}\nwb_tint={}\nlp_reduction={}\nlp_gain={}\nlp_uniformity={}\nlp_advanced={}\nlp_density={}\nlp_adaptability={}\n",
+            self.black, self.white, self.gamma, self.wb_temp, self.wb_tint,
+            self.lp.reduction, self.lp.gain, self.lp.uniformity, self.lp.advanced, self.lp.density, self.lp.adaptability,
         ));
         out.push_str(&format!(
             "exposure_ev={}\nwhites={}\nhighlights={}\nblacks={}\nshadows={}\ncontrast={}\nintensity={}\nsaturation={}\n",
@@ -293,8 +295,15 @@ impl ProjectFile {
                     "gamma" => project.gamma = parse_float(value, "gamma", n)?,
                     "wb_temp" => project.wb_temp = parse_float(value, "wb_temp", n)?,
                     "wb_tint" => project.wb_tint = parse_float(value, "wb_tint", n)?,
-                    "light_pollution" => {
-                        project.light_pollution = parse_float(value, "light_pollution", n)?
+                    "lp_reduction" => project.lp.reduction = parse_float(value, "lp_reduction", n)?,
+                    "lp_gain" => project.lp.gain = parse_float(value, "lp_gain", n)?,
+                    "lp_uniformity" => {
+                        project.lp.uniformity = parse_float(value, "lp_uniformity", n)?
+                    }
+                    "lp_advanced" => project.lp.advanced = parse_bool(value, "lp_advanced", n)?,
+                    "lp_density" => project.lp.density = parse_float(value, "lp_density", n)?,
+                    "lp_adaptability" => {
+                        project.lp.adaptability = parse_float(value, "lp_adaptability", n)?
                     }
                     "exposure_ev" => {
                         project.tone.exposure_ev = parse_double(value, "exposure_ev", n)?

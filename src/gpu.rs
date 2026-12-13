@@ -223,6 +223,59 @@ impl Default for TrailSettings {
     }
 }
 
+/// Light-pollution settings (Nebulb `LightPollution`, inferred semantics).
+/// `reduction` 0..5 (step .02), `gain` -100..+100, `uniformity` 0..100;
+/// `advanced` selects the estimation method (Óptimo=false, Avanzado=true);
+/// when advanced, `density` 0..100 (step 25) and `adaptability` 1..5 tune the
+/// adaptive surface grid/blur.
+#[derive(Clone, Copy, Debug)]
+pub struct LpSettings {
+    pub reduction: f32,
+    pub gain: f32,
+    pub uniformity: f32,
+    pub advanced: bool,
+    pub density: f32,
+    pub adaptability: f32,
+}
+
+impl Default for LpSettings {
+    fn default() -> Self {
+        Self {
+            reduction: 0.0,
+            gain: 0.0,
+            uniformity: 0.0,
+            advanced: false,
+            density: 0.0,
+            adaptability: 1.0,
+        }
+    }
+}
+
+/// Sampled mean luminance of a frame (subsampled for speed).
+fn frame_mean_luminance(frame: &Frame) -> f32 {
+    let pixel_count = (frame.width as usize) * (frame.height as usize);
+    if pixel_count == 0 {
+        return 0.0;
+    }
+    let target = 4096.min(pixel_count);
+    let stride = (pixel_count / target).max(1);
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    let mut idx = 0usize;
+    while idx < pixel_count {
+        let base = idx * 4;
+        sum += 0.2126 * frame.pixels[base]
+            + 0.7152 * frame.pixels[base + 1]
+            + 0.0722 * frame.pixels[base + 2];
+        count += 1;
+        idx += stride;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    sum / count as f32
+}
+
 /// GPU context holding the device, queue and compute pipelines.
 pub struct GpuContext {
     pub device: wgpu::Device,
@@ -884,12 +937,12 @@ impl GpuContext {
     /// Light-pollution reduction: estimate a smooth background surface over the
     /// frame and subtract it scaled by `reduction` (0..5, Nebulb `GetLightPollutionReductionMax`).
     /// Runs entirely on the GPU in banded passes; alpha (coverage) is left intact.
-    pub fn reduce_light_pollution(&self, frame: &Frame, reduction: f32) -> Result<Frame> {
+    pub fn reduce_light_pollution(&self, frame: &Frame, settings: &LpSettings) -> Result<Frame> {
         anyhow::ensure!(
-            reduction.is_finite() && (0.0..=5.0).contains(&reduction),
+            settings.reduction.is_finite() && (0.0..=5.0).contains(&settings.reduction),
             "reduction must be in 0..=5"
         );
-        if reduction <= 0.0 {
+        if settings.reduction <= 0.0 {
             return Ok(frame.clone());
         }
         let width = frame.width;
@@ -899,7 +952,14 @@ impl GpuContext {
             .context("image dimensions overflow")?;
         let limits = self.device.limits();
         let tile_capacity = develop_tile_capacity(&limits, pixel_count, None)?;
-        let block_size = 16u32;
+        // Nebulb estimation: Óptimo uses the default 16px grid; Avanzado tunes the
+        // grid from `density` (finer = smaller blocks) and the blur from
+        // `adaptability`. Both inferred.
+        let block_size = if settings.advanced {
+            (32.0 - settings.density / 4.0).clamp(4.0, 32.0) as u32
+        } else {
+            16u32
+        };
         let grid_w = width.div_ceil(block_size);
         let grid_h = height.div_ceil(block_size);
         let grid_floats = (grid_w as usize)
@@ -908,8 +968,16 @@ impl GpuContext {
         let grid_bytes = grid_floats
             .checked_mul(std::mem::size_of::<f32>())
             .context("grid size overflow")?;
-        let reduction_k = reduction / 5.0;
-        let blur_radius = (grid_w as usize / 4).clamp(4, 64) as u32;
+        // Gain scales the reduction strength linearly (±100 -> 0..2x).
+        let reduction_k = ((settings.reduction / 5.0) * (1.0 + settings.gain / 100.0)).max(0.0);
+        // Uniformity blends the adaptive surface toward the global mean luminance.
+        let uniformity = (settings.uniformity / 100.0).clamp(0.0, 1.0);
+        let uniform_lum = frame_mean_luminance(frame);
+        let blur_radius = if settings.advanced {
+            (settings.adaptability as u32 * 4).clamp(1, 64)
+        } else {
+            (grid_w as usize / 4).clamp(4, 64) as u32
+        };
 
         // Band rows: whole blocks, sized to the tile pixel budget.
         let rows_per_tile = tile_capacity / (width as usize).max(1);
@@ -972,8 +1040,8 @@ impl GpuContext {
                     stage: 0,
                     band_row0: 0,
                     band_rows: band_rows as u32,
-                    _pad0: 0,
-                    _pad1: 0,
+                    uniformity,
+                    uniform_lum,
                 }]),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
@@ -1032,8 +1100,8 @@ impl GpuContext {
                 stage: 0,
                 band_row0: row0 as u32,
                 band_rows: rows as u32,
-                _pad0: 0,
-                _pad1: 0,
+                uniformity,
+                uniform_lum,
             };
             self.queue
                 .write_buffer(&params_buf, 0, bytemuck::cast_slice(&[p]));
@@ -1069,8 +1137,8 @@ impl GpuContext {
                 stage,
                 band_row0: 0,
                 band_rows: 0,
-                _pad0: 0,
-                _pad1: 0,
+                uniformity,
+                uniform_lum,
             };
             self.queue
                 .write_buffer(&params_buf, 0, bytemuck::cast_slice(&[p]));
@@ -1116,8 +1184,8 @@ impl GpuContext {
                 stage: 3,
                 band_row0: row0 as u32,
                 band_rows: rows as u32,
-                _pad0: 0,
-                _pad1: 0,
+                uniformity,
+                uniform_lum,
             };
             self.queue
                 .write_buffer(&params_buf, 0, bytemuck::cast_slice(&[p]));
@@ -1730,8 +1798,8 @@ struct LpParams {
     stage: u32,
     band_row0: u32,
     band_rows: u32,
-    _pad0: u32,
-    _pad1: u32,
+    uniformity: f32,
+    uniform_lum: f32,
 }
 
 #[cfg(test)]
@@ -2089,7 +2157,15 @@ mod tests {
             pixel[3] = 1.0;
         }
         let frame = Frame::new(32, 32, pixels).unwrap();
-        let out = gpu.reduce_light_pollution(&frame, 5.0).unwrap();
+        let out = gpu
+            .reduce_light_pollution(
+                &frame,
+                &LpSettings {
+                    reduction: 5.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(
             out.pixels[0] < 0.05,
             "background not removed: {:?}",
@@ -2097,7 +2173,15 @@ mod tests {
         );
         assert!((out.pixels[3] - 1.0).abs() < 1e-5, "alpha must stay intact");
         // reduction 0 is a no-op clone.
-        let zero = gpu.reduce_light_pollution(&frame, 0.0).unwrap();
+        let zero = gpu
+            .reduce_light_pollution(
+                &frame,
+                &LpSettings {
+                    reduction: 0.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(zero.pixels, frame.pixels);
     }
 }

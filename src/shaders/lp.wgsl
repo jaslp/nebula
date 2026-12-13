@@ -20,8 +20,8 @@ struct LpParams {
     stage: u32,
     band_row0: u32,
     band_rows: u32,
-    _pad0: u32,
-    _pad1: u32,
+    uniformity: f32,
+    uniform_lum: f32,
 }
 
 @group(0) @binding(0) var<storage, read> frames: array<f32>;
@@ -137,7 +137,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let s10 = surface[y0c * gw + x1c];
         let s01 = surface[y1c * gw + x0c];
         let s11 = surface[y1c * gw + x1c];
-        let s = mix(mix(s00, s10, tx), mix(s01, s11, tx), ty);
+        let s_raw = mix(mix(s00, s10, tx), mix(s01, s11, tx), ty);
+        // Uniformity blends the adaptive surface toward the global mean.
+        let s = mix(s_raw, params.uniform_lum, params.uniformity);
 
         let src = (params.band_row0 * params.width + local_x) * 4u;
         let k = params.reduction_k;

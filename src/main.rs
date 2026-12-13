@@ -19,7 +19,9 @@ mod widgets;
 
 use anyhow::Context;
 use eframe::egui;
-use gpu::{FlyingResult, FlyingSettings, Frame, GpuContext, StackTimings, TrailSettings};
+use gpu::{
+    FlyingResult, FlyingSettings, Frame, GpuContext, LpSettings, StackTimings, TrailSettings,
+};
 use icons::Icon;
 use masks::{BrushSettings, BrushTool, MaskKind, MaskLayer};
 use project::ProjectFile;
@@ -54,7 +56,7 @@ struct DevelopSettings {
     gamma: f32,
     wb_temp: f32,
     wb_tint: f32,
-    light_pollution: f32,
+    lp: LpSettings,
     tone: tone::DevelopAdjustments,
 }
 
@@ -120,7 +122,7 @@ struct NebulaApp {
     gamma: f32,
     wb_temp: f32,
     wb_tint: f32,
-    light_pollution: f32,
+    lp: LpSettings,
     tone: tone::DevelopAdjustments,
     status: String,
     texture: Option<egui::TextureHandle>,
@@ -210,7 +212,7 @@ impl NebulaApp {
             gamma: 1.0,
             wb_temp: 0.0,
             wb_tint: 0.0,
-            light_pollution: 0.0,
+            lp: LpSettings::default(),
             tone: tone::DevelopAdjustments::default(),
             status: "Listo para importar".to_string(),
             texture: None,
@@ -283,7 +285,7 @@ impl NebulaApp {
             gamma: self.gamma,
             wb_temp: self.wb_temp,
             wb_tint: self.wb_tint,
-            light_pollution: self.light_pollution,
+            lp: self.lp,
             tone: self.tone,
         }
     }
@@ -788,7 +790,7 @@ impl NebulaApp {
         self.gamma = 1.0;
         self.wb_temp = 0.0;
         self.wb_tint = 0.0;
-        self.light_pollution = 0.0;
+        self.lp = LpSettings::default();
         self.tone = tone::DevelopAdjustments::default();
         self.status = "Listo para importar".to_string();
         self.texture_dirty = true;
@@ -867,7 +869,7 @@ impl NebulaApp {
         self.gamma = file.gamma;
         self.wb_temp = file.wb_temp;
         self.wb_tint = file.wb_tint;
-        self.light_pollution = file.light_pollution;
+        self.lp = file.lp;
         self.tone = file.tone;
         if let Some(save) = file.sky_mask.as_ref().filter(|m| {
             self.frames
@@ -948,7 +950,7 @@ impl NebulaApp {
             gamma: self.gamma,
             wb_temp: self.wb_temp,
             wb_tint: self.wb_tint,
-            light_pollution: self.light_pollution,
+            lp: self.lp,
             tone: self.tone,
             sky_mask: project::MaskSave::from_layer(Some(&self.sky_mask)),
             horizon_mask: project::MaskSave::from_layer(Some(&self.horizon_mask)),
@@ -1932,17 +1934,68 @@ impl eframe::App for NebulaApp {
                             .changed();
                             reveal_changed |= widgets::slider(
                                 ui,
-                                "Contaminación lumínica",
-                                &mut self.light_pollution,
+                                "Reducción LP",
+                                &mut self.lp.reduction,
                                 0.0..=5.0,
                                 0.0,
-                                1,
+                                2,
                                 Track::Plain,
                             )
                             .changed();
+                            reveal_changed |= widgets::slider(
+                                ui,
+                                "Ganancia LP",
+                                &mut self.lp.gain,
+                                -100.0..=100.0,
+                                0.0,
+                                0,
+                                Track::Plain,
+                            )
+                            .changed();
+                            reveal_changed |= widgets::slider(
+                                ui,
+                                "Uniformidad LP",
+                                &mut self.lp.uniformity,
+                                0.0..=100.0,
+                                0.0,
+                                0,
+                                Track::Plain,
+                            )
+                            .changed();
+                            let est_selected = if self.lp.advanced { 1 } else { 0 };
+                            if let Some(i) = widgets::segmented(
+                                ui,
+                                &[(None, "Óptimo"), (None, "Avanzado")],
+                                est_selected,
+                            ) {
+                                self.lp.advanced = i == 1;
+                                reveal_changed = true;
+                            }
+                            if self.lp.advanced {
+                                reveal_changed |= widgets::slider(
+                                    ui,
+                                    "Densidad",
+                                    &mut self.lp.density,
+                                    0.0..=100.0,
+                                    0.0,
+                                    0,
+                                    Track::Plain,
+                                )
+                                .changed();
+                                reveal_changed |= widgets::slider(
+                                    ui,
+                                    "Adaptabilidad",
+                                    &mut self.lp.adaptability,
+                                    1.0..=5.0,
+                                    1.0,
+                                    0,
+                                    Track::Plain,
+                                )
+                                .changed();
+                            }
                             widgets::hint(
                                 ui,
-                                "Resta la superficie de fondo estimada (Nebulb: máximo 5). Aplica también a trazas.",
+                                "Superficie de contaminación lumínica (Nebulb). Óptimo/Avanzado; Avanzado añade densidad y adaptabilidad.",
                             );
                         });
 
@@ -2194,8 +2247,8 @@ fn develop_base(
     .map(|g| [g[0], g[1], g[2]])
     .unwrap_or([1.0, 1.0, 1.0]);
     let lp_frame;
-    let input = if settings.light_pollution > 0.0 {
-        lp_frame = gpu.reduce_light_pollution(source, settings.light_pollution)?;
+    let input = if settings.lp.reduction > 0.0 {
+        lp_frame = gpu.reduce_light_pollution(source, &settings.lp)?;
         &lp_frame
     } else {
         source
