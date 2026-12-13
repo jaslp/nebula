@@ -13,6 +13,7 @@ struct Params {
 @group(0) @binding(1) var<storage, read_write> output: array<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var<storage, read> masks: array<u32>;
+@group(0) @binding(4) var<storage, read_write> flying_counter: array<atomic<u32>>;
 
 fn is_valid(frame_index: u32, pixel_index: u32) -> bool {
     let word_index = frame_index * params.mask_words_per_frame + pixel_index / 32u;
@@ -278,6 +279,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    if (flying_on && flying_removed > 0u) {
+        atomicAdd(&flying_counter[0], 1u);
+    }
     let all_flying = flying_on && valid_count > 0u && flying_removed == valid_count;
     if (all_flying) {
         output[output_index] = 0.0;

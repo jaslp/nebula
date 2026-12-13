@@ -321,3 +321,64 @@ timeline, histograma y exportación. REA mantiene `fblib.dll` abierto.
 
 ### Comando de compilación (autoritativo)
 `cd "C:\proyectos\nebula"; & "$env:USERPROFILE\.cargo\bin\cargo" build --release`
+
+---
+
+## Contaminación lumínica + objetos voladores (REA + implementación, 07/12/2026)
+
+**Evidencia REA (`fblib.dll` + `nebulb2.exe`):**
+- `fb::GetLightPollutionReductionMax` (0x1802614a0) devuelve el float de
+  `DAT_180868ad0` = `0x40A00000` = **5.0** → tope del parámetro de reducción.
+- `fb::Set/GetConfig_Extra_ExtendedLightPollutionLimit` (int): límite extendido
+  de contaminación (config).
+- `Merger::EstimateLightPollution_Basic(Mat, Mat, int, bool)` y
+  `EstimateLightPollution_AdaptativeSurface` (TBB `parallel_for`, lambdas en
+  0x180874320/810/9d0): estiman la superficie de contaminación (básica y
+  adaptativa). No indexadas como procedures (miembros privados); algoritmo
+  exacto sin descompilar.
+- Flujo en el exe: "estimating light pollution (Image width/Total…)",
+  "Light pollution estimated OK", "removing light pollution", "Light pollution
+  removed OK", "Removing corrupt light pollution file" → la estimación se
+  **cachea a archivo** y se reutiliza; eliminación por sustracción de la
+  superficie estimada.
+- Objetos voladores — API `fb::FlyingObjects_*`: `AreDetected`,
+  `AutomaticRadiantClassification(+IsOnlySelectedObjects)`,
+  `ClassifySelectionAs`, `ResetDefaultClassification`, `GetSummary`,
+  `ExportReport`, `GetLastSelectedInfoStd`, `Set/GetDisplayedObjects`,
+  `Set/GetDrawingModes`, `RefreshDisplayMasks`, `ReleaseAllGhosts`,
+  `ReleaseUnselectedGhosts`, `SetSkyAlignment/GetSkyAlignment`,
+  `DisableReviewImage/IsReviewImageEnabled/GetReviewImageIdxOffset`,
+  `ClearSelection`. Config: `SetStackingConfigParams_FlyingObjects_Enabled`,
+  `…_Sesitivity` (typo del binario). StarTrails: `Enabled/Fading/FadingMethod/
+  FillGaps/GapSize/RemoveFlyingObjects/AutoStrayLightDetection/AutoTwilightDetection`.
+  Etiquetas de clase: `METEOR`, `SATELLITE`, `METEORO`, `GHOST`; `packMeteor`,
+  `packStarTrails`, `GPSSatellites`.
+
+**Implementado en Nebula (commit `cd345e2`, push `feature/dev`):**
+- **Contaminación lumínica** (`src/shaders/lp.wgsl` + `GpuContext::reduce_light_pollution`):
+  superficie de fondo adaptativa en GPU. Pasos: (0) medias de luminancia por
+  bloque 16×16 (alfa>0 = válido) por banda; (1/2) blur separable de la rejilla de
+  bloques (radio `clamp(grid_w/4,4,64)`); (3) sustracción `rgb - superficie·k`,
+  `k = reduction/5` (tope Nebulb 5.0), alfa intacto. Teselado por bandas como
+  develop; readback síncrono por banda. Slider UI 0..5 en "Niveles"; se aplica
+  antes del revelado (`develop_base`) → también afecta trazas. Param
+  `light_pollution` en proyecto.
+- **Objetos voladores** (`stack.wgsl` + `FlyingSettings`): en modo cielo, umbral
+  `center_lum + sensitivity·robust_scale`; píxeles por encima se descartan del
+  media; si todos los samples válidos son voladores → salida cero/alfa 0.
+  Funciona cuando el clip sigma está desactivado (<6 tomas). Checkbox UI
+  "Rechazar objetos voladores (cielo)" + slider sensibilidad 0.5..5 (def 2.0).
+  Params stack ampliados (`flying_enabled`, `flying_sensitivity`). Keys de
+  proyecto `flying_objects`/`flying_sensitivity`.
+- **Verificado:** `cargo test` 69/69 (nuevos: `gpu_light_pollution_subtracts_background`,
+  `gpu_flying_rejection_removes_transient_pixel`); `cargo build --release` exit 0.
+
+**Pendiente / trade-offs:**
+- Mapeo `k = reduction/5` y umbral voladores son **inferidos** (el algoritmo
+  exacto de `EstimateLightPollution_*` no está descompilado). Validar contra
+  secuencias reales.
+- Clasificación METEOR/SATELLITE/GHOST y ghosts/review de Nebulb **no**
+  implementados (solo rechazo binario). Siguiente incremento.
+- LP relee la entrada dos veces (bloques + apply); optimizable manteniendo la
+  entrada en VRAM entre passes. Rejilla de bloques pequeña (cabe en un tile).
+- Modo trazas: sin rechazo de voladores (las trazas son el objetivo).

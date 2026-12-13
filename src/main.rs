@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use widgets::{ButtonKind, Track};
 
 struct PendingStack {
-    receiver: Receiver<anyhow::Result<(Frame, StackTimings)>>,
+    receiver: Receiver<anyhow::Result<(Frame, StackTimings, u32)>>,
     started_at: Instant,
 }
 
@@ -512,11 +512,11 @@ impl NebulaApp {
             .spawn(move || {
                 let result = gpu
                     .stack(&frames, sigma, mode, ground_mask, &flying)
-                    .and_then(|(mut frame, timings)| {
+                    .and_then(|(mut frame, timings, rejected)| {
                         if let Some(mask) = sky_mask {
                             stacking::apply_sky_mask(&mut frame, &frames[0], &mask)?;
                         }
-                        Ok((frame, timings))
+                        Ok((frame, timings, rejected))
                     });
                 let _ = sender.send(result);
             });
@@ -537,9 +537,13 @@ impl NebulaApp {
         }
     }
 
-    fn finish_stack(&mut self, result: anyhow::Result<(Frame, StackTimings)>, elapsed_ms: f32) {
+    fn finish_stack(
+        &mut self,
+        result: anyhow::Result<(Frame, StackTimings, u32)>,
+        elapsed_ms: f32,
+    ) {
         match result {
-            Ok((f, timings)) => {
+            Ok((f, timings, rejected)) => {
                 self.last_stack_ms = elapsed_ms;
                 self.last_stack_timings = Some(timings);
                 self.stacked = Some(f);
@@ -558,11 +562,20 @@ impl NebulaApp {
                     StackMode::Sky => "Alineadas y apiladas",
                     StackMode::Trails => "Compuestas para trazas",
                 };
-                self.status = format!(
-                    "{operation} {} imágenes en {:.0} ms",
-                    self.frames.len(),
-                    self.last_stack_ms
-                );
+                if self.flying_objects && rejected > 0 {
+                    self.status = format!(
+                        "{operation} {} imágenes en {:.0} ms — {} píxeles con objetos voladores rechazados",
+                        self.frames.len(),
+                        self.last_stack_ms,
+                        rejected
+                    );
+                } else {
+                    self.status = format!(
+                        "{operation} {} imágenes en {:.0} ms",
+                        self.frames.len(),
+                        self.last_stack_ms
+                    );
+                }
             }
             Err(error) => self.status = format!("Error al apilar: {error:#}"),
         }

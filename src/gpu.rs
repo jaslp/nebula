@@ -75,6 +75,7 @@ fn create_stack_gpu_slot(
     input_bytes: usize,
     mask_buffer_bytes: usize,
     output_bytes: usize,
+    counter: &wgpu::Buffer,
 ) -> StackGpuSlot {
     let frames = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("stack-frames-tile"),
@@ -124,6 +125,10 @@ fn create_stack_gpu_slot(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: masks.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: counter.as_entire_binding(),
             },
         ],
     });
@@ -239,7 +244,7 @@ impl GpuContext {
         mode: crate::stacking::StackMode,
         ground_mask: Option<crate::stacking::GroundMask>,
         flying: &FlyingSettings,
-    ) -> Result<(Frame, StackTimings)> {
+    ) -> Result<(Frame, StackTimings, u32)> {
         self.stack_inner(frames, sigma, mode, ground_mask, flying, None)
     }
 
@@ -251,7 +256,7 @@ impl GpuContext {
         ground_mask: Option<crate::stacking::GroundMask>,
         flying: &FlyingSettings,
         max_tile_pixels: Option<usize>,
-    ) -> Result<(Frame, StackTimings)> {
+    ) -> Result<(Frame, StackTimings, u32)> {
         anyhow::ensure!(!frames.is_empty(), "no frames to stack");
         anyhow::ensure!(sigma.is_finite() && sigma > 0.0, "sigma must be positive");
         anyhow::ensure!(
@@ -397,6 +402,16 @@ impl GpuContext {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -419,6 +434,13 @@ impl GpuContext {
                 cache: None,
             });
 
+        let counter_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("stack-flying-counter"),
+                contents: bytemuck::cast_slice(&[0u32]),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
         let slots = (0..STACK_READBACK_RING_SIZE)
             .map(|_| {
                 create_stack_gpu_slot(
@@ -428,6 +450,7 @@ impl GpuContext {
                     input_bytes,
                     mask_buffer_bytes,
                     output_bytes,
+                    &counter_buf,
                 )
             })
             .collect::<Vec<_>>();
@@ -535,7 +558,41 @@ impl GpuContext {
         if let Some(mask) = ground_mask {
             crate::stacking::freeze_ground(&mut result, &frames[0], mask)?;
         }
-        Ok((result, timings))
+
+        // Read back the flying-object rejection counter.
+        let rejected = if flying.enabled {
+            let counter_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stack-counter-staging"),
+                size: 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("stack-counter-encoder"),
+                });
+            encoder.copy_buffer_to_buffer(&counter_buf, 0, &counter_staging, 0, 4);
+            self.queue.submit(Some(encoder.finish()));
+            let slice = counter_staging.slice(..4);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })?;
+            rx.recv().context("counter readback channel closed")??;
+            let data = slice.get_mapped_range().context("failed to map counter")?;
+            let value = bytemuck::cast_slice::<u8, u32>(&data)[0];
+            drop(data);
+            counter_staging.unmap();
+            value
+        } else {
+            0
+        };
+        Ok((result, timings, rejected))
     }
 
     /// Develop stretch: apply a levels/stretch curve to a single frame.
@@ -1271,7 +1328,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let (sky, _) = gpu
+        let (sky, _, _) = gpu
             .stack(
                 &frames,
                 2.5,
@@ -1282,7 +1339,7 @@ mod tests {
             .unwrap();
         assert!((sky.pixels[0] - 0.1).abs() < 1e-5);
 
-        let (tiled_sky, _) = gpu
+        let (tiled_sky, _, _) = gpu
             .stack_inner(
                 &frames,
                 2.5,
@@ -1299,7 +1356,7 @@ mod tests {
                 .all(|(whole, tiled)| (whole - tiled).abs() < 1e-5)
         );
 
-        let (trails, _) = gpu
+        let (trails, _, _) = gpu
             .stack(
                 &frames,
                 2.5,
@@ -1345,7 +1402,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let (clean, _) = gpu
+        let (clean, _, rejected) = gpu
             .stack(
                 &frames,
                 2.5,
@@ -1362,8 +1419,9 @@ mod tests {
             "transient not rejected: {:?}",
             clean.pixels[0]
         );
+        assert!(rejected >= 1, "flying counter should count the transient");
 
-        let (dirty, _) = gpu
+        let (dirty, _, _) = gpu
             .stack(
                 &frames,
                 2.5,
