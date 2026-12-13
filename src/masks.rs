@@ -534,6 +534,7 @@ pub fn overlay_image_preview(
     frame: &Frame,
     sky: &MaskLayer,
     horizon: &MaskLayer,
+    flying: Option<&[u32]>,
     show_highlights: bool,
     show_shadows: bool,
     max_dimension: u32,
@@ -590,6 +591,12 @@ pub fn overlay_image_preview(
                     horizon.pixels[mask_index] as f32 / u8::MAX as f32
                         * horizon.opacity.clamp(0.0, 1.0),
                 );
+            }
+            if let Some(mask) = flying {
+                let fly_index = (mask_y * frame.width as usize + mask_x).min(mask.len() - 1);
+                if mask[fly_index] >= 200 {
+                    blend_overlay(&mut color, [255, 40, 90], 0.8);
+                }
             }
             let offset = (y * width + x) * 4;
             rgba[offset..offset + 4].copy_from_slice(&[
@@ -807,11 +814,11 @@ mod tests {
         let mut horizon = MaskLayer::new([0, 255, 0]);
         horizon.ensure_dimensions(1, 1).unwrap();
 
-        let overlay = overlay_image_preview(&frame, &sky, &horizon, false, false, 1).unwrap();
+        let overlay = overlay_image_preview(&frame, &sky, &horizon, None, false, false, 1).unwrap();
         assert_eq!(overlay.pixels[0].r(), overlay.pixels[0].a());
         assert!((110..=120).contains(&overlay.pixels[0].a()));
         sky.visible = false;
-        let overlay = overlay_image_preview(&frame, &sky, &horizon, false, false, 1).unwrap();
+        let overlay = overlay_image_preview(&frame, &sky, &horizon, None, false, false, 1).unwrap();
         assert_eq!(overlay.pixels[0].a(), 0);
     }
 
@@ -825,7 +832,7 @@ mod tests {
         let mut horizon = MaskLayer::new([0, 255, 0]);
         horizon.ensure_dimensions(4, 2).unwrap();
 
-        let overlay = overlay_image_preview(&frame, &sky, &horizon, false, false, 2).unwrap();
+        let overlay = overlay_image_preview(&frame, &sky, &horizon, None, false, false, 2).unwrap();
 
         assert_eq!(overlay.size, [2, 1]);
         assert_eq!(overlay.pixels[0].a(), 0);
@@ -858,21 +865,21 @@ mod tests {
         horizon.ensure_dimensions(1, 1).unwrap();
 
         let highlight_overlay =
-            overlay_image_preview(&highlights, &sky, &horizon, true, false, 1).unwrap();
+            overlay_image_preview(&highlights, &sky, &horizon, None, true, false, 1).unwrap();
         let shadow_overlay =
-            overlay_image_preview(&shadows, &sky, &horizon, false, true, 1).unwrap();
+            overlay_image_preview(&shadows, &sky, &horizon, None, false, true, 1).unwrap();
 
         assert!(highlight_overlay.pixels[0].a() > 0);
         assert!(shadow_overlay.pixels[0].a() > 0);
         assert_eq!(
-            overlay_image_preview(&highlights, &sky, &horizon, false, false, 1)
+            overlay_image_preview(&highlights, &sky, &horizon, None, false, false, 1)
                 .unwrap()
                 .pixels[0]
                 .a(),
             0
         );
         assert_eq!(
-            overlay_image_preview(&shadows, &sky, &horizon, false, false, 1)
+            overlay_image_preview(&shadows, &sky, &horizon, None, false, false, 1)
                 .unwrap()
                 .pixels[0]
                 .a(),

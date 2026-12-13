@@ -76,6 +76,7 @@ fn create_stack_gpu_slot(
     mask_buffer_bytes: usize,
     output_bytes: usize,
     counter: &wgpu::Buffer,
+    flying_mask: &wgpu::Buffer,
 ) -> StackGpuSlot {
     let frames = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("stack-frames-tile"),
@@ -130,6 +131,10 @@ fn create_stack_gpu_slot(
                 binding: 4,
                 resource: counter.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: flying_mask.as_entire_binding(),
+            },
         ],
     });
     StackGpuSlot {
@@ -175,6 +180,13 @@ pub struct FlyingCounts {
     pub meteor: u32,
     pub satellite: u32,
     pub ghost: u32,
+}
+
+/// Flying rejection result: counts plus a full-resolution mask (255 = rejected).
+#[derive(Clone, Debug, Default)]
+pub struct FlyingResult {
+    pub counts: FlyingCounts,
+    pub mask: Vec<u32>,
 }
 
 /// Flying-object rejection settings for sky stacking (Nebulb `FlyingObjects`).
@@ -253,7 +265,7 @@ impl GpuContext {
         mode: crate::stacking::StackMode,
         ground_mask: Option<crate::stacking::GroundMask>,
         flying: &FlyingSettings,
-    ) -> Result<(Frame, StackTimings, FlyingCounts)> {
+    ) -> Result<(Frame, StackTimings, FlyingResult)> {
         self.stack_inner(frames, sigma, mode, ground_mask, flying, None)
     }
 
@@ -265,7 +277,7 @@ impl GpuContext {
         ground_mask: Option<crate::stacking::GroundMask>,
         flying: &FlyingSettings,
         max_tile_pixels: Option<usize>,
-    ) -> Result<(Frame, StackTimings, FlyingCounts)> {
+    ) -> Result<(Frame, StackTimings, FlyingResult)> {
         anyhow::ensure!(!frames.is_empty(), "no frames to stack");
         anyhow::ensure!(sigma.is_finite() && sigma > 0.0, "sigma must be positive");
         anyhow::ensure!(
@@ -421,6 +433,16 @@ impl GpuContext {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -448,8 +470,31 @@ impl GpuContext {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("stack-flying-counter"),
                 contents: bytemuck::cast_slice(&[0u32; 4]),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
             });
+        // Flying rejection mask (255 = rejected pixel), one u32 per pixel.
+        let mask_bytes = pixel_count * 4;
+        let flying_mask_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stack-flying-mask"),
+            size: mask_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // Reset counters/mask per stack call (buffers persist in GpuContext).
+        {
+            let mut clear = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("stack-flying-clear"),
+                });
+            clear.clear_buffer(&counter_buf, 0, Some(16));
+            clear.clear_buffer(&flying_mask_buf, 0, Some(mask_bytes as u64));
+            self.queue.submit(Some(clear.finish()));
+        }
         let slots = (0..STACK_READBACK_RING_SIZE)
             .map(|_| {
                 create_stack_gpu_slot(
@@ -460,6 +505,7 @@ impl GpuContext {
                     mask_buffer_bytes,
                     output_bytes,
                     &counter_buf,
+                    &flying_mask_buf,
                 )
             })
             .collect::<Vec<_>>();
@@ -568,11 +614,17 @@ impl GpuContext {
             crate::stacking::freeze_ground(&mut result, &frames[0], mask)?;
         }
 
-        // Read back the flying-object rejection counters.
-        let counts = if flying.enabled {
+        // Read back the flying-object counters and rejection mask.
+        let flying_result = if flying.enabled {
             let counter_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("stack-counter-staging"),
                 size: 16,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mask_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stack-flying-mask-staging"),
+                size: mask_bytes as u64,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -582,18 +634,27 @@ impl GpuContext {
                     label: Some("stack-counter-encoder"),
                 });
             encoder.copy_buffer_to_buffer(&counter_buf, 0, &counter_staging, 0, 16);
+            encoder.copy_buffer_to_buffer(&flying_mask_buf, 0, &mask_staging, 0, mask_bytes as u64);
             self.queue.submit(Some(encoder.finish()));
-            let slice = counter_staging.slice(..16);
+            let counter_slice = counter_staging.slice(..16);
+            let mask_slice = mask_staging.slice(..(mask_bytes as u64));
             let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |result| {
+            let tx2 = tx.clone();
+            counter_slice.map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
+            });
+            mask_slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx2.send(result);
             });
             self.device.poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: None,
             })?;
             rx.recv().context("counter readback channel closed")??;
-            let data = slice.get_mapped_range().context("failed to map counter")?;
+            rx.recv().context("mask readback channel closed")??;
+            let data = counter_slice
+                .get_mapped_range()
+                .context("failed to map counter")?;
             let values = bytemuck::cast_slice::<u8, u32>(&data);
             let counts = FlyingCounts {
                 total: values[0],
@@ -603,11 +664,18 @@ impl GpuContext {
             };
             drop(data);
             counter_staging.unmap();
-            counts
+            let mask_data = mask_slice
+                .get_mapped_range()
+                .context("failed to map mask")?;
+            let mask_values = bytemuck::cast_slice::<u8, u32>(&mask_data);
+            let mask = mask_values[..pixel_count].to_vec();
+            drop(mask_data);
+            mask_staging.unmap();
+            FlyingResult { counts, mask }
         } else {
-            FlyingCounts::default()
+            FlyingResult::default()
         };
-        Ok((result, timings, counts))
+        Ok((result, timings, flying_result))
     }
 
     /// Develop stretch: apply a levels/stretch curve to a single frame.
@@ -1417,7 +1485,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let (clean, _, counts) = gpu
+        let (clean, _, flying) = gpu
             .stack(
                 &frames,
                 2.5,
@@ -1435,8 +1503,13 @@ mod tests {
             clean.pixels[0]
         );
         assert!(
-            counts.total >= 1,
+            flying.counts.total >= 1,
             "flying counter should count the transient"
+        );
+        assert_eq!(
+            flying.mask.get(0),
+            Some(&255u32),
+            "rejected pixel must be masked"
         );
 
         let (dirty, _, _) = gpu

@@ -14,6 +14,7 @@ struct Params {
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var<storage, read> masks: array<u32>;
 @group(0) @binding(4) var<storage, read_write> flying_counter: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> flying_mask: array<u32>;
 
 fn is_valid(frame_index: u32, pixel_index: u32) -> bool {
     let word_index = frame_index * params.mask_words_per_frame + pixel_index / 32u;
@@ -288,6 +289,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (flying_on && flying_removed > 0u) {
+        flying_mask[pixel_index] = 255u;
         atomicAdd(&flying_counter[0], 1u);
         // Heuristic classification: persistent -> satellite; single-frame
         // elongated -> meteor; single-frame isolated -> ghost.

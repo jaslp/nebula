@@ -19,7 +19,7 @@ mod widgets;
 
 use anyhow::Context;
 use eframe::egui;
-use gpu::{FlyingCounts, FlyingSettings, Frame, GpuContext, StackTimings};
+use gpu::{FlyingResult, FlyingSettings, Frame, GpuContext, StackTimings};
 use icons::Icon;
 use masks::{BrushSettings, BrushTool, MaskKind, MaskLayer};
 use project::ProjectFile;
@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use widgets::{ButtonKind, Track};
 
 struct PendingStack {
-    receiver: Receiver<anyhow::Result<(Frame, StackTimings, FlyingCounts)>>,
+    receiver: Receiver<anyhow::Result<(Frame, StackTimings, FlyingResult)>>,
     started_at: Instant,
 }
 
@@ -103,6 +103,7 @@ struct NebulaApp {
     brush_tool: BrushTool,
     sky_mask: MaskLayer,
     horizon_mask: MaskLayer,
+    flying_mask: Option<Vec<u32>>,
     mask_overlay_texture: Option<egui::TextureHandle>,
     mask_overlay_dirty: bool,
     mask_refinement_sensitivity: f32,
@@ -184,6 +185,7 @@ impl NebulaApp {
             brush_tool: BrushTool::Add,
             sky_mask: MaskLayer::new([60, 190, 255]),
             horizon_mask: MaskLayer::new([255, 170, 55]),
+            flying_mask: None,
             mask_overlay_texture: None,
             mask_overlay_dirty: true,
             mask_refinement_sensitivity: 0.5,
@@ -512,11 +514,11 @@ impl NebulaApp {
             .spawn(move || {
                 let result = gpu
                     .stack(&frames, sigma, mode, ground_mask, &flying)
-                    .and_then(|(mut frame, timings, counts)| {
+                    .and_then(|(mut frame, timings, flying)| {
                         if let Some(mask) = sky_mask {
                             stacking::apply_sky_mask(&mut frame, &frames[0], &mask)?;
                         }
-                        Ok((frame, timings, counts))
+                        Ok((frame, timings, flying))
                     });
                 let _ = sender.send(result);
             });
@@ -539,14 +541,19 @@ impl NebulaApp {
 
     fn finish_stack(
         &mut self,
-        result: anyhow::Result<(Frame, StackTimings, FlyingCounts)>,
+        result: anyhow::Result<(Frame, StackTimings, FlyingResult)>,
         elapsed_ms: f32,
     ) {
         match result {
-            Ok((f, timings, counts)) => {
+            Ok((f, timings, flying)) => {
                 self.last_stack_ms = elapsed_ms;
                 self.last_stack_timings = Some(timings);
                 self.stacked = Some(f);
+                self.flying_mask = if flying.mask.is_empty() {
+                    None
+                } else {
+                    Some(flying.mask)
+                };
                 self.preview_source = None;
                 self.developed = None;
                 self.preview_developed = None;
@@ -562,14 +569,14 @@ impl NebulaApp {
                     StackMode::Sky => "Alineadas y apiladas",
                     StackMode::Trails => "Compuestas para trazas",
                 };
-                if self.flying_objects && counts.total > 0 {
+                if self.flying_objects && flying.counts.total > 0 {
                     self.status = format!(
                         "{operation} {} imágenes en {:.0} ms — voladores: {} meteoros, {} satélites, {} fantasmas",
                         self.frames.len(),
                         self.last_stack_ms,
-                        counts.meteor,
-                        counts.satellite,
-                        counts.ghost
+                        flying.counts.meteor,
+                        flying.counts.satellite,
+                        flying.counts.ghost
                     );
                 } else {
                     self.status = format!(
@@ -1851,6 +1858,7 @@ impl eframe::App for NebulaApp {
                         f,
                         &self.sky_mask,
                         &self.horizon_mask,
+                        self.flying_mask.as_deref(),
                         self.show_highlight_clipping,
                         self.show_shadow_clipping,
                         overlay_limit,
