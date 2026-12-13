@@ -205,6 +205,24 @@ impl Default for FlyingSettings {
     }
 }
 
+/// Star-trail settings (Nebulb `StarTrails`, inferred semantics).
+/// `fading` applies a progressive fade-in envelope over frame position in the
+/// max-per-channel trail composition; `fading_method` 0 = linear, 1 = cosine.
+#[derive(Clone, Copy, Debug)]
+pub struct TrailSettings {
+    pub fading: bool,
+    pub fading_method: u32,
+}
+
+impl Default for TrailSettings {
+    fn default() -> Self {
+        Self {
+            fading: false,
+            fading_method: 0,
+        }
+    }
+}
+
 /// GPU context holding the device, queue and compute pipelines.
 pub struct GpuContext {
     pub device: wgpu::Device,
@@ -216,6 +234,8 @@ pub struct GpuContext {
     lp_pipeline: wgpu::ComputePipeline,
     fill_bind_layout: wgpu::BindGroupLayout,
     fill_pipeline: wgpu::ComputePipeline,
+    stray_bind_layout: wgpu::BindGroupLayout,
+    stray_pipeline: wgpu::ComputePipeline,
 }
 
 impl GpuContext {
@@ -248,6 +268,7 @@ impl GpuContext {
         let (develop_bind_layout, develop_pipeline) = create_develop_pipeline(&device);
         let (lp_bind_layout, lp_pipeline) = create_lp_pipeline(&device);
         let (fill_bind_layout, fill_pipeline) = create_fill_pipeline(&device);
+        let (stray_bind_layout, stray_pipeline) = create_stray_pipeline(&device);
 
         Ok(Some(Self {
             device,
@@ -259,6 +280,8 @@ impl GpuContext {
             lp_pipeline,
             fill_bind_layout,
             fill_pipeline,
+            stray_bind_layout,
+            stray_pipeline,
         }))
     }
 
@@ -270,8 +293,9 @@ impl GpuContext {
         mode: crate::stacking::StackMode,
         ground_mask: Option<crate::stacking::GroundMask>,
         flying: &FlyingSettings,
+        trails: &TrailSettings,
     ) -> Result<(Frame, StackTimings, FlyingResult)> {
-        self.stack_inner(frames, sigma, mode, ground_mask, flying, None)
+        self.stack_inner(frames, sigma, mode, ground_mask, flying, trails, None)
     }
 
     fn stack_inner(
@@ -281,6 +305,7 @@ impl GpuContext {
         mode: crate::stacking::StackMode,
         ground_mask: Option<crate::stacking::GroundMask>,
         flying: &FlyingSettings,
+        trails: &TrailSettings,
         max_tile_pixels: Option<usize>,
     ) -> Result<(Frame, StackTimings, FlyingResult)> {
         anyhow::ensure!(!frames.is_empty(), "no frames to stack");
@@ -366,6 +391,8 @@ impl GpuContext {
         };
         let flying_enabled = u32::from(flying.enabled);
         let flying_sensitivity = flying.sensitivity;
+        let fading_enabled = u32::from(trails.fading);
+        let fading_method = trails.fading_method;
         let initial_params = Params {
             num_frames: frame_count,
             sigma,
@@ -374,6 +401,8 @@ impl GpuContext {
             tile_pixels: tile_capacity as u32,
             flying_enabled,
             flying_sensitivity,
+            fading_enabled,
+            fading_method,
             _padding: 0,
         };
         let shader = self
@@ -559,6 +588,8 @@ impl GpuContext {
                 tile_pixels: tile_pixels as u32,
                 flying_enabled,
                 flying_sensitivity,
+                fading_enabled,
+                fading_method,
                 _padding: 0,
             };
             self.queue
@@ -1249,6 +1280,114 @@ impl GpuContext {
 
         Frame::new(width, height, output)
     }
+
+    /// Nebulb StarTrails AutoStrayLightDetection (inferred): suppress isolated
+    /// bright outliers relative to the local neighbourhood mean.
+    pub fn suppress_stray_light(&self, frame: &Frame, factor: f32) -> Result<Frame> {
+        anyhow::ensure!(frame.width > 0 && frame.height > 0, "empty frame");
+        anyhow::ensure!(
+            factor.is_finite() && factor > 0.0,
+            "factor must be positive"
+        );
+        let width = frame.width;
+        let height = frame.height;
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .context("image dimensions overflow")?;
+        let frame_bytes = pixel_count
+            .checked_mul(4)
+            .and_then(|v| v.checked_mul(4))
+            .context("frame size overflow")?;
+
+        let input_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stray-input"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let output_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stray-output"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stray-staging"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&input_buf, 0, bytemuck::cast_slice(&frame.pixels));
+
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("stray-params"),
+                contents: bytemuck::cast_slice(&[StrayParams {
+                    width,
+                    height,
+                    factor,
+                    _pad: 0.0,
+                }]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stray-bind-group"),
+            layout: &self.stray_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: output_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("stray-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("stray-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.stray_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(pixel_count.div_ceil(256) as u32, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output_buf, 0, &staging_buf, 0, frame_bytes as u64);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging_buf.slice(..(frame_bytes as u64));
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })?;
+        rx.recv().context("stray readback channel closed")??;
+        let data = slice
+            .get_mapped_range()
+            .context("failed to map stray output")?;
+        let mut output = vec![0.0f32; pixel_count * 4];
+        output.copy_from_slice(bytemuck::cast_slice::<u8, f32>(&data));
+        drop(data);
+        staging_buf.unmap();
+
+        Frame::new(width, height, output)
+    }
 }
 
 fn develop_tile_capacity(
@@ -1487,6 +1626,71 @@ fn create_fill_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct StrayParams {
+    width: u32,
+    height: u32,
+    factor: f32,
+    _pad: f32,
+}
+
+fn create_stray_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("stray-shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/stray_light.wgsl").into()),
+    });
+    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("stray-bind-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("stray-layout"),
+        bind_group_layouts: &[Some(&bind_layout)],
+        ..Default::default()
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("stray-pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (bind_layout, pipeline)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     num_frames: u32,
     sigma: f32,
@@ -1495,6 +1699,8 @@ struct Params {
     tile_pixels: u32,
     flying_enabled: u32,
     flying_sensitivity: f32,
+    fading_enabled: u32,
+    fading_method: u32,
     _padding: u32,
 }
 
@@ -1598,6 +1804,100 @@ mod tests {
     }
 
     #[test]
+    fn gpu_trail_fading_dims_early_frame() {
+        let gpu = match GpuContext::new() {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) => {
+                eprintln!("Skipping GPU fading test: no adapter available");
+                return;
+            }
+            Err(error) => {
+                eprintln!("Skipping GPU fading test: {error:#}");
+                return;
+            }
+        };
+        // 6 frames; pixel 0 bright (0.9) only in frame 0, dark elsewhere.
+        let frames = (0..6)
+            .map(|index| {
+                let mut pixels = vec![0.1; 32 * 32 * 4];
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel[3] = 1.0;
+                }
+                if index == 0 {
+                    pixels[..4].copy_from_slice(&[0.9, 0.9, 0.9, 1.0]);
+                }
+                Frame::new(32, 32, pixels).unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        let (nofade, _, _) = gpu
+            .stack(
+                &frames,
+                2.5,
+                StackMode::Trails,
+                None,
+                &FlyingSettings::default(),
+                &TrailSettings::default(),
+            )
+            .unwrap();
+        assert!(
+            (nofade.pixels[0] - 0.9).abs() < 1e-5,
+            "no-fade max: {:?}",
+            nofade.pixels[0]
+        );
+
+        let (fade, _, _) = gpu
+            .stack(
+                &frames,
+                2.5,
+                StackMode::Trails,
+                None,
+                &FlyingSettings::default(),
+                &TrailSettings {
+                    fading: true,
+                    fading_method: 0,
+                },
+            )
+            .unwrap();
+        // Linear fade: frame 0 weight 0 -> pixel 0 falls back to the dark frames.
+        assert!(
+            (fade.pixels[0] - 0.1).abs() < 1e-5,
+            "faded pixel: {:?}",
+            fade.pixels[0]
+        );
+    }
+
+    #[test]
+    fn gpu_stray_light_suppresses_isolated_bright() {
+        let gpu = match GpuContext::new() {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) => {
+                eprintln!("Skipping GPU stray test: no adapter available");
+                return;
+            }
+            Err(error) => {
+                eprintln!("Skipping GPU stray test: {error:#}");
+                return;
+            }
+        };
+        // Background 0.2 with one isolated bright stray pixel at (8, 8).
+        let mut pixels = vec![0.2; 32 * 32 * 4];
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 1.0;
+        }
+        let stray = (8 * 32 + 8) as usize * 4;
+        pixels[stray..stray + 4].copy_from_slice(&[0.9, 0.9, 0.9, 1.0]);
+        let frame = Frame::new(32, 32, pixels).unwrap();
+        let out = gpu.suppress_stray_light(&frame, 2.0).unwrap();
+        assert!(
+            out.pixels[stray] < 0.5,
+            "stray not suppressed: {:?}",
+            out.pixels[stray]
+        );
+        assert!((out.pixels[0] - 0.2).abs() < 1e-5, "background changed");
+    }
+
+    #[test]
     fn develop_tile_capacity_respects_storage_dispatch_and_test_limits() {
         let limits = wgpu::Limits {
             max_storage_buffer_binding_size: 64,
@@ -1656,6 +1956,7 @@ mod tests {
                 StackMode::Sky,
                 None,
                 &FlyingSettings::default(),
+                &TrailSettings::default(),
             )
             .unwrap();
         assert!((sky.pixels[0] - 0.1).abs() < 1e-5);
@@ -1667,6 +1968,7 @@ mod tests {
                 StackMode::Sky,
                 None,
                 &FlyingSettings::default(),
+                &TrailSettings::default(),
                 Some(384),
             )
             .unwrap();
@@ -1684,6 +1986,7 @@ mod tests {
                 StackMode::Trails,
                 None,
                 &FlyingSettings::default(),
+                &TrailSettings::default(),
             )
             .unwrap();
         assert!((trails.pixels[0] - 0.9).abs() < 1e-5);
@@ -1733,6 +2036,7 @@ mod tests {
                     enabled: true,
                     sensitivity: 1.0,
                 },
+                &TrailSettings::default(),
             )
             .unwrap();
         assert!(
@@ -1757,6 +2061,7 @@ mod tests {
                 StackMode::Sky,
                 None,
                 &FlyingSettings::default(),
+                &TrailSettings::default(),
             )
             .unwrap();
         assert!(

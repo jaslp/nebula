@@ -19,7 +19,7 @@ mod widgets;
 
 use anyhow::Context;
 use eframe::egui;
-use gpu::{FlyingResult, FlyingSettings, Frame, GpuContext, StackTimings};
+use gpu::{FlyingResult, FlyingSettings, Frame, GpuContext, StackTimings, TrailSettings};
 use icons::Icon;
 use masks::{BrushSettings, BrushTool, MaskKind, MaskLayer};
 use project::ProjectFile;
@@ -60,6 +60,32 @@ struct DevelopSettings {
 
 const LIVE_PREVIEW_MAX_DIMENSION: u32 = 1024;
 
+/// Sampled mean luminance of a frame (subsampled for speed). Used by the
+/// inferred Nebulb AutoTwilight gate to reject frames with an over-bright sky.
+fn sampled_mean_luminance(frame: &Frame) -> f32 {
+    let pixel_count = (frame.width as usize) * (frame.height as usize);
+    if pixel_count == 0 {
+        return 0.0;
+    }
+    let target = 4096.min(pixel_count);
+    let stride = (pixel_count / target).max(1);
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    let mut idx = 0usize;
+    while idx < pixel_count {
+        let base = idx * 4;
+        sum += 0.2126 * frame.pixels[base]
+            + 0.7152 * frame.pixels[base + 1]
+            + 0.0722 * frame.pixels[base + 2];
+        count += 1;
+        idx += stride;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    sum / count as f32
+}
+
 struct NebulaApp {
     gpu: Option<Arc<GpuContext>>,
     gpu_error: Option<String>,
@@ -83,6 +109,12 @@ struct NebulaApp {
     flying_sensitivity: f32,
     fill_gaps: bool,
     gap_size: f32,
+    fading: bool,
+    fading_method: u32,
+    twilight: bool,
+    twilight_threshold: f32,
+    stray_light: bool,
+    stray_factor: f32,
     black: f32,
     white: f32,
     gamma: f32,
@@ -167,6 +199,12 @@ impl NebulaApp {
             flying_sensitivity: 2.0,
             fill_gaps: false,
             gap_size: 4.0,
+            fading: false,
+            fading_method: 0,
+            twilight: false,
+            twilight_threshold: 0.35,
+            stray_light: false,
+            stray_factor: 2.0,
             black: 0.0,
             white: 1.0,
             gamma: 1.0,
@@ -501,6 +539,25 @@ impl NebulaApp {
             enabled: self.flying_objects,
             sensitivity: self.flying_sensitivity,
         };
+        let trails = TrailSettings {
+            fading: self.fading,
+            fading_method: self.fading_method,
+        };
+        // Nebulb AutoTwilightDetection (inferred): drop frames whose sky is too
+        // bright (twilight). Sampled mean luminance gate; if all frames would be
+        // dropped, keep all to avoid an empty stack.
+        let filtered: Option<Vec<Frame>> = if self.twilight {
+            let threshold = self.twilight_threshold;
+            let mut kept = Vec::new();
+            for frame in frames.iter() {
+                if sampled_mean_luminance(frame) <= threshold {
+                    kept.push(frame.clone());
+                }
+            }
+            if kept.is_empty() { None } else { Some(kept) }
+        } else {
+            None
+        };
         let ground_mask = self.freeze_ground.then_some(GroundMask {
             horizon: self.ground_horizon,
             feather: self.ground_feather,
@@ -516,8 +573,9 @@ impl NebulaApp {
         let worker = std::thread::Builder::new()
             .name("nebula-stack".to_string())
             .spawn(move || {
+                let src: &[Frame] = filtered.as_deref().unwrap_or(frames.as_slice());
                 let result = gpu
-                    .stack(&frames, sigma, mode, ground_mask, &flying)
+                    .stack(src, sigma, mode, ground_mask, &flying, &trails)
                     .and_then(|(mut frame, timings, flying)| {
                         if let Some(mask) = sky_mask {
                             stacking::apply_sky_mask(&mut frame, &frames[0], &mask)?;
@@ -558,6 +616,19 @@ impl NebulaApp {
                 } else {
                     Some(flying.mask)
                 };
+                if self.stray_light {
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        if let Some(base) = self.stacked.as_ref() {
+                            match gpu.suppress_stray_light(base, self.stray_factor) {
+                                Ok(cleaned) => self.stacked = Some(cleaned),
+                                Err(error) => {
+                                    self.status =
+                                        format!("Error al suprimir luz parásita: {error:#}")
+                                }
+                            }
+                        }
+                    }
+                }
                 if self.stack_mode == StackMode::Trails && self.fill_gaps {
                     if let (Some(gpu), Some(mask)) = (self.gpu.as_ref(), self.flying_mask.as_ref())
                     {
@@ -706,6 +777,12 @@ impl NebulaApp {
         self.flying_sensitivity = 2.0;
         self.fill_gaps = false;
         self.gap_size = 4.0;
+        self.fading = false;
+        self.fading_method = 0;
+        self.twilight = false;
+        self.twilight_threshold = 0.35;
+        self.stray_light = false;
+        self.stray_factor = 2.0;
         self.black = 0.0;
         self.white = 1.0;
         self.gamma = 1.0;
@@ -779,6 +856,12 @@ impl NebulaApp {
         self.flying_sensitivity = file.flying_sensitivity;
         self.fill_gaps = file.fill_gaps;
         self.gap_size = file.gap_size;
+        self.fading = file.fading;
+        self.fading_method = file.fading_method;
+        self.twilight = file.twilight;
+        self.twilight_threshold = file.twilight_threshold;
+        self.stray_light = file.stray_light;
+        self.stray_factor = file.stray_factor;
         self.black = file.black;
         self.white = file.white;
         self.gamma = file.gamma;
@@ -854,6 +937,12 @@ impl NebulaApp {
             flying_sensitivity: self.flying_sensitivity,
             fill_gaps: self.fill_gaps,
             gap_size: self.gap_size,
+            fading: self.fading,
+            fading_method: self.fading_method,
+            twilight: self.twilight,
+            twilight_threshold: self.twilight_threshold,
+            stray_light: self.stray_light,
+            stray_factor: self.stray_factor,
             black: self.black,
             white: self.white,
             gamma: self.gamma,
@@ -1500,6 +1589,53 @@ impl eframe::App for NebulaApp {
                                         "Copia el vecino brillante más cercano dentro del radio para cerrar huecos dejados por voladores rechazados.",
                                     );
                                 }
+                                ui.checkbox(&mut self.fading, "Desvanecer trazas (fading)");
+                                if self.fading {
+                                    let method = if self.fading_method == 1 { 1 } else { 0 };
+                                    if let Some(i) = widgets::segmented(
+                                        ui,
+                                        &[(None, "Lineal"), (None, "Coseno")],
+                                        method,
+                                    ) {
+                                        self.fading_method = i as u32;
+                                    }
+                                    widgets::hint(
+                                        ui,
+                                        "Reduce la contribución de las tomas tempranas para que la traza aparezca gradualmente.",
+                                    );
+                                }
+                            }
+                            ui.checkbox(&mut self.twilight, "Detectar crepúsculo automáticamente");
+                            if self.twilight {
+                                widgets::slider(
+                                    ui,
+                                    "Umbral crepúsculo",
+                                    &mut self.twilight_threshold,
+                                    0.05..=0.9,
+                                    0.35,
+                                    2,
+                                    Track::Plain,
+                                );
+                                widgets::hint(
+                                    ui,
+                                    "Descarta tomas con cielo demasiado brillante (crepúsculo) antes de apilar.",
+                                );
+                            }
+                            ui.checkbox(&mut self.stray_light, "Suprimir luz parásita");
+                            if self.stray_light {
+                                widgets::slider(
+                                    ui,
+                                    "Factor luz parásita",
+                                    &mut self.stray_factor,
+                                    1.2..=5.0,
+                                    2.0,
+                                    1,
+                                    Track::Plain,
+                                );
+                                widgets::hint(
+                                    ui,
+                                    "Atenúa puntos brillantes aislados respecto al fondo local, conservando estrellas en cielo oscuro.",
+                                );
                             }
                             ui.checkbox(&mut self.freeze_ground, "Congelar suelo desde la primera toma");
                             if self.freeze_ground {

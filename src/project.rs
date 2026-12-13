@@ -84,6 +84,12 @@ pub struct ProjectFile {
     pub flying_sensitivity: f32,
     pub fill_gaps: bool,
     pub gap_size: f32,
+    pub fading: bool,
+    pub fading_method: u32,
+    pub twilight: bool,
+    pub twilight_threshold: f32,
+    pub stray_light: bool,
+    pub stray_factor: f32,
     pub black: f32,
     pub white: f32,
     pub gamma: f32,
@@ -108,6 +114,12 @@ impl Default for ProjectFile {
             flying_sensitivity: 2.0,
             fill_gaps: false,
             gap_size: 4.0,
+            fading: false,
+            fading_method: 0,
+            twilight: false,
+            twilight_threshold: 0.35,
+            stray_light: false,
+            stray_factor: 2.0,
             black: 0.0,
             white: 1.0,
             gamma: 1.0,
@@ -138,7 +150,7 @@ impl ProjectFile {
         }
         out.push_str("\n[stack]\n");
         out.push_str(&format!(
-            "stack_mode={}\nfreeze_ground={}\nground_horizon={}\nground_feather={}\nsigma={}\nflying_objects={}\nflying_sensitivity={}\nfill_gaps={}\ngap_size={}\n",
+            "stack_mode={}\nfreeze_ground={}\nground_horizon={}\nground_feather={}\nsigma={}\nflying_objects={}\nflying_sensitivity={}\nfill_gaps={}\ngap_size={}\nfading={}\nfading_method={}\ntwilight={}\ntwilight_threshold={}\nstray_light={}\nstray_factor={}\n",
             match self.stack_mode {
                 StackMode::Sky => "sky",
                 StackMode::Trails => "trails",
@@ -151,6 +163,12 @@ impl ProjectFile {
             self.flying_sensitivity,
             self.fill_gaps,
             self.gap_size,
+            self.fading,
+            self.fading_method,
+            self.twilight,
+            self.twilight_threshold,
+            self.stray_light,
+            self.stray_factor,
         ));
         out.push_str("\n[develop]\n");
         out.push_str(&format!(
@@ -257,6 +275,16 @@ impl ProjectFile {
                     }
                     "fill_gaps" => project.fill_gaps = parse_bool(value, "fill_gaps", n)?,
                     "gap_size" => project.gap_size = parse_float(value, "gap_size", n)?,
+                    "fading" => project.fading = parse_bool(value, "fading", n)?,
+                    "fading_method" => {
+                        project.fading_method = parse_float(value, "fading_method", n)? as u32
+                    }
+                    "twilight" => project.twilight = parse_bool(value, "twilight", n)?,
+                    "twilight_threshold" => {
+                        project.twilight_threshold = parse_float(value, "twilight_threshold", n)?
+                    }
+                    "stray_light" => project.stray_light = parse_bool(value, "stray_light", n)?,
+                    "stray_factor" => project.stray_factor = parse_float(value, "stray_factor", n)?,
                     other => bail!("ajuste [stack] desconocido {other:?} (línea {n})"),
                 },
                 Section::Develop => match key {

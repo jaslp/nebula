@@ -6,6 +6,8 @@ struct Params {
     tile_pixels: u32,
     flying_enabled: u32,
     flying_sensitivity: f32,
+    fading_enabled: u32,
+    fading_method: u32,
     _padding: u32,
 }
 
@@ -34,6 +36,20 @@ fn median3_vec4(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>) -> vec4<f32> {
     return max(min(a, b), min(max(a, b), c));
 }
 
+// Nebulb StarTrails Fading (inferred): progressive fade-in envelope over frame
+// position. method 0 = linear, 1 = cosine (smoothstep). Earlier frames contribute
+// less, so the trail "fades in" across the sequence.
+fn fade_weight(i: u32, num_frames: u32, method: u32) -> f32 {
+    if (num_frames <= 1u) {
+        return 1.0;
+    }
+    let t = f32(i) / f32(num_frames - 1u);
+    if (method == 1u) {
+        return t * t * (3.0 - 2.0 * t);
+    }
+    return t;
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pixel_index = gid.x;
@@ -45,6 +61,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let frame_stride = params.tile_pixels * 4u;
 
     if (params.mode == 1u) {
+        let fading_on = params.fading_enabled != 0u;
         var brightest = vec4<f32>(0.0);
         var found = false;
         for (var i = 0u; i < params.num_frames; i++) {
@@ -52,12 +69,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             let base = i * frame_stride + output_index;
-            let color = vec4<f32>(
+            var color = vec4<f32>(
                 frames[base],
                 frames[base + 1u],
                 frames[base + 2u],
                 frames[base + 3u]
             );
+            if (fading_on) {
+                color = color * fade_weight(i, params.num_frames, params.fading_method);
+            }
             if (!found) {
                 brightest = color;
                 found = true;
