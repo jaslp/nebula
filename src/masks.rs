@@ -435,6 +435,23 @@ fn flood_sky_region(frame: &Frame) -> Result<Vec<u8>> {
         .sum::<f32>()
         / width as f32;
     let lum_gate = seed_lum * 0.4;
+    // Global sky reference: mean color of the seed row. Regions far from the
+    // sky's average color (buildings, foliage) are excluded even when locally
+    // continuous, which stops gradual leaks into architecture.
+    let seed_mean: [f32; 3] = {
+        let mut acc = [0.0f32; 3];
+        for x in 0..width {
+            let c = rgb(frame, x);
+            for ch in 0..3 {
+                acc[ch] += c[ch];
+            }
+        }
+        for ch in 0..3 {
+            acc[ch] /= width as f32;
+        }
+        acc
+    };
+    let ref_tol_sq = 0.12f32 * 0.12f32;
     // Max per-step color change allowed while growing. Sharp jumps (obstacle
     // edges) exceed this and stop the flood.
     let step_threshold_sq = 0.06f32 * 0.06f32;
@@ -459,6 +476,9 @@ fn flood_sky_region(frame: &Frame) -> Result<Vec<u8>> {
             }
             let neighbor = rgb(frame, neighbor_index);
             if luminance_from_rgb(neighbor) < lum_gate {
+                continue;
+            }
+            if color_distance_squared(neighbor, seed_mean) >= ref_tol_sq {
                 continue;
             }
             if color_distance_squared(neighbor, current) >= step_threshold_sq {

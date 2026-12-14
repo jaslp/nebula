@@ -106,6 +106,7 @@ struct NebulaApp {
     stack_mode: StackMode,
     master_index: Option<usize>,
     stacked_trails: Option<Frame>,
+    stacked_raw: Option<Frame>,
     view_output: u32,
     freeze_ground: bool,
     ground_horizon: f32,
@@ -201,6 +202,7 @@ impl NebulaApp {
             stack_mode: StackMode::Sky,
             master_index: None,
             stacked_trails: None,
+            stacked_raw: None,
             view_output: 0,
             freeze_ground: false,
             ground_horizon: 0.65,
@@ -508,12 +510,43 @@ impl NebulaApp {
         self.stacked.as_ref()
     }
 
+    /// Re-fuse the master image from the raw stack (horizon/feather changed
+    /// after stacking).
+    fn refuse_master(&mut self) {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        let Some(idx) = self.master_index else {
+            return;
+        };
+        let Some(raw) = self.stacked_raw.as_ref() else {
+            return;
+        };
+        if idx >= self.frames.len() {
+            return;
+        }
+        let master = &self.frames[idx];
+        match gpu.composite_master(raw, master, self.ground_horizon, self.ground_feather) {
+            Ok(fused) => {
+                self.stacked = Some(fused);
+                self.texture_dirty = true;
+                self.mask_overlay_dirty = true;
+                self.preview_source_revision = self.preview_source_revision.wrapping_add(1);
+                self.schedule_develop();
+            }
+            Err(error) => {
+                self.status = format!("Error al re-fusionar imagen maestra: {error:#}");
+            }
+        }
+    }
+
     fn clear_frames(&mut self) {
         self.frames = Arc::new(Vec::new());
         self.frame_paths.clear();
         self.master_index = None;
         self.stacked = None;
         self.stacked_trails = None;
+        self.stacked_raw = None;
         self.view_output = 0;
         self.mask_preview_source = None;
         self.preview_source = None;
@@ -653,6 +686,7 @@ impl NebulaApp {
             Ok((f, timings, flying, secondary)) => {
                 self.last_stack_ms = elapsed_ms;
                 self.last_stack_timings = Some(timings);
+                self.stacked_raw = Some(f.clone());
                 self.stacked = Some(f);
                 self.stacked_trails = secondary;
                 self.flying_mask = if flying.mask.is_empty() {
@@ -867,6 +901,7 @@ impl NebulaApp {
         self.stack_mode = StackMode::Sky;
         self.master_index = None;
         self.stacked_trails = None;
+        self.stacked_raw = None;
         self.view_output = 0;
         self.freeze_ground = false;
         self.ground_horizon = 0.65;
@@ -1813,7 +1848,7 @@ impl eframe::App for NebulaApp {
                             }
                             ui.checkbox(&mut self.freeze_ground, "Congelar suelo desde la primera toma");
                             if self.freeze_ground {
-                                widgets::slider(
+                                let horizon_changed = widgets::slider(
                                     ui,
                                     "Línea de horizonte",
                                     &mut self.ground_horizon,
@@ -1821,8 +1856,9 @@ impl eframe::App for NebulaApp {
                                     0.5,
                                     2,
                                     Track::Plain,
-                                );
-                                widgets::slider(
+                                )
+                                .changed();
+                                let feather_changed = widgets::slider(
                                     ui,
                                     "Suavizado",
                                     &mut self.ground_feather,
@@ -1830,7 +1866,11 @@ impl eframe::App for NebulaApp {
                                     0.0,
                                     3,
                                     Track::Plain,
-                                );
+                                )
+                                .changed();
+                                if horizon_changed || feather_changed {
+                                    self.refuse_master();
+                                }
                                 widgets::hint(
                                     ui,
                                     "Máscara horizontal manual; ajusta la línea sobre la vista previa.",
