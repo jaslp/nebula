@@ -317,6 +317,8 @@ pub struct GpuContext {
     glow_bind_layout: wgpu::BindGroupLayout,
     glow_pipeline_h: wgpu::ComputePipeline,
     glow_pipeline_v: wgpu::ComputePipeline,
+    master_bind_layout: wgpu::BindGroupLayout,
+    master_pipeline: wgpu::ComputePipeline,
 }
 
 impl GpuContext {
@@ -351,6 +353,7 @@ impl GpuContext {
         let (fill_bind_layout, fill_pipeline) = create_fill_pipeline(&device);
         let (stray_bind_layout, stray_pipeline) = create_stray_pipeline(&device);
         let (glow_bind_layout, glow_pipeline_h, glow_pipeline_v) = create_glow_pipeline(&device);
+        let (master_bind_layout, master_pipeline) = create_master_pipeline(&device);
 
         Ok(Some(Self {
             device,
@@ -367,6 +370,8 @@ impl GpuContext {
             glow_bind_layout,
             glow_pipeline_h,
             glow_pipeline_v,
+            master_bind_layout,
+            master_pipeline,
         }))
     }
 
@@ -1655,6 +1660,131 @@ impl GpuContext {
 
         Frame::new(width, height, output)
     }
+
+    /// Master-image fusion (Nebulb "imagen maestra"): the master frame replaces
+    /// the stack below the horizon with a feathered transition.
+    pub fn composite_master(
+        &self,
+        stack: &Frame,
+        master: &Frame,
+        horizon: f32,
+        feather: f32,
+    ) -> Result<Frame> {
+        anyhow::ensure!(stack.width == master.width && stack.height == master.height, "master and stack dimensions differ");
+        anyhow::ensure!(
+            horizon.is_finite() && (0.0..=1.0).contains(&horizon),
+            "horizon must be 0..1"
+        );
+        anyhow::ensure!(feather.is_finite() && feather >= 0.0, "feather must be >= 0");
+        let width = stack.width;
+        let height = stack.height;
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .context("image dimensions overflow")?;
+        let frame_bytes = pixel_count
+            .checked_mul(4)
+            .and_then(|v| v.checked_mul(4))
+            .context("frame size overflow")?;
+
+        let stack_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("master-stack"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let master_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("master-frame"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let output_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("master-output"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("master-staging"),
+            size: frame_bytes as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&stack_buf, 0, bytemuck::cast_slice(&stack.pixels));
+        self.queue.write_buffer(&master_buf, 0, bytemuck::cast_slice(&master.pixels));
+
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("master-params"),
+                contents: bytemuck::cast_slice(&[MasterParams {
+                    width,
+                    height,
+                    horizon,
+                    feather,
+                }]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("master-bind-group"),
+            layout: &self.master_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: stack_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: master_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("master-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("master-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.master_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(pixel_count.div_ceil(256) as u32, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output_buf, 0, &staging_buf, 0, frame_bytes as u64);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging_buf.slice(..(frame_bytes as u64));
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })?;
+        rx.recv().context("master readback channel closed")??;
+        let data = slice
+            .get_mapped_range()
+            .context("failed to map master output")?;
+        let mut output = vec![0.0f32; pixel_count * 4];
+        output.copy_from_slice(bytemuck::cast_slice::<u8, f32>(&data));
+        drop(data);
+        staging_buf.unmap();
+
+        Frame::new(width, height, output)
+    }
 }
 
 fn develop_tile_capacity(
@@ -2056,6 +2186,83 @@ fn create_glow_pipeline(
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct MasterParams {
+    width: u32,
+    height: u32,
+    horizon: f32,
+    feather: f32,
+}
+
+fn create_master_pipeline(
+    device: &wgpu::Device,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("master-shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/master.wgsl").into()),
+    });
+    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("master-bind-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("master-layout"),
+        bind_group_layouts: &[Some(&bind_layout)],
+        ..Default::default()
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("master-pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (bind_layout, pipeline)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     num_frames: u32,
     sigma: f32,
@@ -2183,6 +2390,31 @@ mod tests {
         let neighbor = (4 * 8 + 5) * 4;
         assert!(out.pixels[neighbor] > 0.01, "{:?}", out.pixels);
         assert!(out.pixels[0] < 0.01);
+        assert!((out.pixels[3] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gpu_master_fusion_replaces_ground_below_horizon() {
+        let gpu = match GpuContext::new() {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) | Err(_) => return,
+        };
+        let [w, h] = [8usize, 8usize];
+        let mut stack_px = vec![0.1f32; w * h * 4];
+        let mut master_px = vec![0.9f32; w * h * 4];
+        for i in (0..stack_px.len()).step_by(4) {
+            stack_px[i + 3] = 1.0;
+            master_px[i + 3] = 1.0;
+        }
+        let stack = Frame::new(w as u32, h as u32, stack_px).unwrap();
+        let master = Frame::new(w as u32, h as u32, master_px).unwrap();
+        let out = gpu.composite_master(&stack, &master, 0.5, 0.0).unwrap();
+        // Bottom row (y=7) is ground -> master value.
+        let bottom = (7 * 8 + 4) * 4;
+        assert!(out.pixels[bottom] > 0.8, "{:?}", out.pixels);
+        // Top row (y=0) is sky -> stack value.
+        let top = (0 * 8 + 4) * 4;
+        assert!(out.pixels[top] < 0.2);
         assert!((out.pixels[3] - 1.0).abs() < 1e-5);
     }
 

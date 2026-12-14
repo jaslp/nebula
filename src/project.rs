@@ -77,6 +77,7 @@ impl MaskSave {
 pub struct ProjectFile {
     pub frames: Vec<PathBuf>,
     pub stack_mode: StackMode,
+    pub master_index: Option<usize>,
     pub freeze_ground: bool,
     pub ground_horizon: f32,
     pub ground_feather: f32,
@@ -109,6 +110,7 @@ impl Default for ProjectFile {
         Self {
             frames: Vec::new(),
             stack_mode: StackMode::Sky,
+            master_index: None,
             freeze_ground: false,
             ground_horizon: 0.65,
             ground_feather: 0.02,
@@ -155,11 +157,12 @@ impl ProjectFile {
         }
         out.push_str("\n[stack]\n");
         out.push_str(&format!(
-            "stack_mode={}\nfreeze_ground={}\nground_horizon={}\nground_feather={}\nsigma={}\nflying_objects={}\nflying_sensitivity={}\nfill_gaps={}\ngap_size={}\nfading={}\nfading_method={}\ntwilight={}\ntwilight_threshold={}\nstray_light={}\nstray_factor={}\ntrail_glow={}\n",
+            "stack_mode={}\nmaster_index={}\nfreeze_ground={}\nground_horizon={}\nground_feather={}\nsigma={}\nflying_objects={}\nflying_sensitivity={}\nfill_gaps={}\ngap_size={}\nfading={}\nfading_method={}\ntwilight={}\ntwilight_threshold={}\nstray_light={}\nstray_factor={}\ntrail_glow={}\n",
             match self.stack_mode {
                 StackMode::Sky => "sky",
                 StackMode::Trails => "trails",
             },
+            self.master_index.map_or(-1, |v| v as i64),
             self.freeze_ground,
             self.ground_horizon,
             self.ground_feather,
@@ -263,6 +266,10 @@ impl ProjectFile {
                             "trails" => StackMode::Trails,
                             other => bail!("modo de apilado inválido {other:?} (línea {n})"),
                         };
+                    }
+                    "master_index" => {
+                        let v = parse_float(value, "master_index", n)?;
+                        project.master_index = if v < 0.0 { None } else { Some(v as usize) };
                     }
                     "freeze_ground" => {
                         project.freeze_ground = parse_bool(value, "freeze_ground", n)?

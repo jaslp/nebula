@@ -104,6 +104,7 @@ struct NebulaApp {
     pending_sky_detection: Option<PendingSkyDetection>,
     deferred_imports: Vec<PathBuf>,
     stack_mode: StackMode,
+    master_index: Option<usize>,
     freeze_ground: bool,
     ground_horizon: f32,
     ground_feather: f32,
@@ -196,6 +197,7 @@ impl NebulaApp {
             pending_sky_detection: None,
             deferred_imports: Vec::new(),
             stack_mode: StackMode::Sky,
+            master_index: None,
             freeze_ground: false,
             ground_horizon: 0.65,
             ground_feather: 0.02,
@@ -494,6 +496,7 @@ impl NebulaApp {
     fn clear_frames(&mut self) {
         self.frames = Arc::new(Vec::new());
         self.frame_paths.clear();
+        self.master_index = None;
         self.stacked = None;
         self.mask_preview_source = None;
         self.preview_source = None;
@@ -660,6 +663,26 @@ impl NebulaApp {
                         }
                     }
                 }
+                if self.stack_mode == StackMode::Sky {
+                    if let (Some(gpu), Some(idx), Some(base)) =
+                        (self.gpu.as_ref(), self.master_index, self.stacked.as_ref())
+                    {
+                        if idx < self.frames.len() {
+                            match gpu.composite_master(
+                                base,
+                                &self.frames[idx],
+                                self.ground_horizon,
+                                self.ground_feather,
+                            ) {
+                                Ok(fused) => self.stacked = Some(fused),
+                                Err(error) => {
+                                    self.status =
+                                        format!("Error al fusionar imagen maestra: {error:#}")
+                                }
+                            }
+                        }
+                    }
+                }
                 self.preview_source = None;
                 self.developed = None;
                 self.preview_developed = None;
@@ -808,6 +831,7 @@ impl NebulaApp {
         self.pending_sky_detection = None;
         self.deferred_imports = Vec::new();
         self.stack_mode = StackMode::Sky;
+        self.master_index = None;
         self.freeze_ground = false;
         self.ground_horizon = 0.65;
         self.ground_feather = 0.02;
@@ -889,6 +913,7 @@ impl NebulaApp {
         self.frames = Arc::new(frames);
         self.frame_paths = paths;
         self.stack_mode = file.stack_mode;
+        self.master_index = file.master_index.filter(|i| *i < self.frames.len());
         self.freeze_ground = file.freeze_ground;
         self.ground_horizon = file.ground_horizon;
         self.ground_feather = file.ground_feather;
@@ -972,6 +997,7 @@ impl NebulaApp {
         let project = ProjectFile {
             frames: self.frame_paths.clone(),
             stack_mode: self.stack_mode,
+            master_index: self.master_index,
             freeze_ground: self.freeze_ground,
             ground_horizon: self.ground_horizon,
             ground_feather: self.ground_feather,
@@ -1577,14 +1603,29 @@ impl eframe::App for NebulaApp {
                             egui::ScrollArea::vertical()
                                 .max_height(160.0)
                                 .show(ui, |ui| {
-                                    for path in &self.frame_paths {
-                                        ui.label(
-                                            egui::RichText::new(
-                                                path.file_name().unwrap_or_default().to_string_lossy(),
+                                    for (i, path) in self.frame_paths.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    path.file_name().unwrap_or_default().to_string_lossy(),
+                                                )
+                                                .size(12.0)
+                                                .color(theme::TEXT_DIM),
+                                            );
+                                            let is_master = self.master_index == Some(i);
+                                            if widgets::button(
+                                                ui,
+                                                Some(Icon::Image),
+                                                if is_master { "Maestra ✓" } else { "Maestra" },
+                                                if is_master { ButtonKind::Primary } else { ButtonKind::Secondary },
+                                                false,
                                             )
-                                            .size(12.0)
-                                            .color(theme::TEXT_DIM),
-                                        );
+                                            .clicked()
+                                            {
+                                                self.master_index =
+                                                    if is_master { None } else { Some(i) };
+                                            }
+                                        });
                                     }
                                 });
                             if !self.frames.is_empty()
