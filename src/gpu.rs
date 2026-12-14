@@ -478,6 +478,7 @@ impl GpuContext {
         let mode_value = match mode {
             crate::stacking::StackMode::Sky => 0,
             crate::stacking::StackMode::Trails => 1,
+            crate::stacking::StackMode::Complete => 0,
         };
         let flying_enabled = u32::from(flying.enabled);
         let flying_sensitivity = flying.sensitivity;

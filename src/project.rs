@@ -161,6 +161,7 @@ impl ProjectFile {
             match self.stack_mode {
                 StackMode::Sky => "sky",
                 StackMode::Trails => "trails",
+                StackMode::Complete => "complete",
             },
             self.master_index.map_or(-1, |v| v as i64),
             self.freeze_ground,
@@ -264,6 +265,7 @@ impl ProjectFile {
                         project.stack_mode = match value {
                             "sky" => StackMode::Sky,
                             "trails" => StackMode::Trails,
+                            "complete" => StackMode::Complete,
                             other => bail!("modo de apilado inválido {other:?} (línea {n})"),
                         };
                     }

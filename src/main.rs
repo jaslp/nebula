@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use widgets::{ButtonKind, Track};
 
 struct PendingStack {
-    receiver: Receiver<anyhow::Result<(Frame, StackTimings, FlyingResult)>>,
+    receiver: Receiver<anyhow::Result<(Frame, StackTimings, FlyingResult, Option<Frame>)>>,
     started_at: Instant,
 }
 
@@ -105,6 +105,8 @@ struct NebulaApp {
     deferred_imports: Vec<PathBuf>,
     stack_mode: StackMode,
     master_index: Option<usize>,
+    stacked_trails: Option<Frame>,
+    view_output: u32,
     freeze_ground: bool,
     ground_horizon: f32,
     ground_feather: f32,
@@ -198,6 +200,8 @@ impl NebulaApp {
             deferred_imports: Vec::new(),
             stack_mode: StackMode::Sky,
             master_index: None,
+            stacked_trails: None,
+            view_output: 0,
             freeze_ground: false,
             ground_horizon: 0.65,
             ground_feather: 0.02,
@@ -422,13 +426,13 @@ impl NebulaApp {
     }
 
     fn refresh_preview_source(&mut self) -> anyhow::Result<()> {
-        let source = self.stacked.as_ref().or_else(|| self.frames.first());
+        let source = self.active_stacked().or_else(|| self.frames.first());
         let mask_preview = source
             .map(|source| {
                 image::frame_to_linear_preview(source, LIVE_PREVIEW_MAX_DIMENSION).map(Arc::new)
             })
             .transpose()?;
-        self.preview_source = development_source(self.stacked.as_ref(), &self.frames)
+        self.preview_source = development_source(self.active_stacked(), &self.frames)
             .and(mask_preview.as_ref().map(Arc::clone));
         self.mask_preview_source = mask_preview;
         Ok(())
@@ -448,7 +452,7 @@ impl NebulaApp {
             self.status = "Importa una imagen antes de detectar el cielo".to_string();
             return;
         };
-        let Some(source) = self.stacked.as_ref().or_else(|| self.frames.first()) else {
+        let Some(source) = self.active_stacked().or_else(|| self.frames.first()) else {
             self.status = "Importa una imagen antes de detectar el cielo".to_string();
             return;
         };
@@ -493,11 +497,24 @@ impl NebulaApp {
         }
     }
 
+    /// Active output frame: for Complete mode the view toggle picks between
+    /// the aligned sky stack and the trail composition.
+    fn active_stacked(&self) -> Option<&Frame> {
+        if self.stack_mode == StackMode::Complete && self.view_output == 1 {
+            if let Some(trails) = self.stacked_trails.as_ref() {
+                return Some(trails);
+            }
+        }
+        self.stacked.as_ref()
+    }
+
     fn clear_frames(&mut self) {
         self.frames = Arc::new(Vec::new());
         self.frame_paths.clear();
         self.master_index = None;
         self.stacked = None;
+        self.stacked_trails = None;
+        self.view_output = 0;
         self.mask_preview_source = None;
         self.preview_source = None;
         self.developed = None;
@@ -585,14 +602,29 @@ impl NebulaApp {
             .name("nebula-stack".to_string())
             .spawn(move || {
                 let src: &[Frame] = filtered.as_deref().unwrap_or(frames.as_slice());
-                let result = gpu
-                    .stack(src, sigma, mode, ground_mask, &flying, &trails)
-                    .and_then(|(mut frame, timings, flying)| {
-                        if let Some(mask) = sky_mask {
-                            stacking::apply_sky_mask(&mut frame, &frames[0], &mask)?;
-                        }
-                        Ok((frame, timings, flying))
-                    });
+                let result = (|| -> anyhow::Result<(Frame, StackTimings, FlyingResult, Option<Frame>)> {
+                    let primary_mode =
+                        if mode == StackMode::Complete { StackMode::Sky } else { mode };
+                    let (mut frame, timings, flying) =
+                        gpu.stack(src, sigma, primary_mode, ground_mask, &flying, &trails)?;
+                    if let Some(mask) = sky_mask {
+                        stacking::apply_sky_mask(&mut frame, &frames[0], &mask)?;
+                    }
+                    let secondary = if mode == StackMode::Complete {
+                        let (trail_frame, _, _) = gpu.stack(
+                            src,
+                            sigma,
+                            StackMode::Trails,
+                            None,
+                            &FlyingSettings::default(),
+                            &trails,
+                        )?;
+                        Some(trail_frame)
+                    } else {
+                        None
+                    };
+                    Ok((frame, timings, flying, secondary))
+                })();
                 let _ = sender.send(result);
             });
         match worker {
@@ -614,14 +646,15 @@ impl NebulaApp {
 
     fn finish_stack(
         &mut self,
-        result: anyhow::Result<(Frame, StackTimings, FlyingResult)>,
+        result: anyhow::Result<(Frame, StackTimings, FlyingResult, Option<Frame>)>,
         elapsed_ms: f32,
     ) {
         match result {
-            Ok((f, timings, flying)) => {
+            Ok((f, timings, flying, secondary)) => {
                 self.last_stack_ms = elapsed_ms;
                 self.last_stack_timings = Some(timings);
                 self.stacked = Some(f);
+                self.stacked_trails = secondary;
                 self.flying_mask = if flying.mask.is_empty() {
                     None
                 } else {
@@ -697,6 +730,7 @@ impl NebulaApp {
                 let operation = match self.stack_mode {
                     StackMode::Sky => "Alineadas y apiladas",
                     StackMode::Trails => "Compuestas para trazas",
+                    StackMode::Complete => "Completo: puntuales + trazas",
                 };
                 if self.flying_objects && flying.counts.total > 0 {
                     self.status = format!(
@@ -730,7 +764,7 @@ impl NebulaApp {
             self.status = "No hay una GPU disponible".to_string();
             return;
         };
-        let Some(source) = development_source(self.stacked.as_ref(), &self.frames) else {
+        let Some(source) = development_source(self.active_stacked(), &self.frames) else {
             self.status = "Importa una imagen o apila varias antes de revelar".to_string();
             return;
         };
@@ -832,6 +866,8 @@ impl NebulaApp {
         self.deferred_imports = Vec::new();
         self.stack_mode = StackMode::Sky;
         self.master_index = None;
+        self.stacked_trails = None;
+        self.view_output = 0;
         self.freeze_ground = false;
         self.ground_horizon = 0.65;
         self.ground_feather = 0.02;
@@ -1637,13 +1673,36 @@ impl eframe::App for NebulaApp {
                         });
 
                         widgets::section(ui, "stack", Icon::Layers, "Apilado", true, |ui| {
-                            let selected = if self.stack_mode == StackMode::Sky { 0 } else { 1 };
+                            let selected = match self.stack_mode {
+                                StackMode::Sky => 0,
+                                StackMode::Trails => 1,
+                                StackMode::Complete => 2,
+                            };
                             if let Some(i) = widgets::segmented(
                                 ui,
-                                &[(Some(Icon::Sky), "Cielo"), (Some(Icon::Trails), "Trazas")],
+                                &[
+                                    (Some(Icon::Sky), "Cielo"),
+                                    (Some(Icon::Trails), "Trazas"),
+                                    (None, "Completo"),
+                                ],
                                 selected,
                             ) {
-                                self.stack_mode = if i == 0 { StackMode::Sky } else { StackMode::Trails };
+                                self.stack_mode = match i {
+                                    0 => StackMode::Sky,
+                                    1 => StackMode::Trails,
+                                    _ => StackMode::Complete,
+                                };
+                                self.view_output = 0;
+                            }
+                            if self.stack_mode == StackMode::Complete && self.stacked_trails.is_some()
+                            {
+                                if let Some(i) = widgets::segmented(
+                                    ui,
+                                    &[(None, "Puntuales"), (None, "Trazas")],
+                                    self.view_output as usize,
+                                ) {
+                                    self.view_output = i as u32;
+                                }
                             }
                             widgets::hint(
                                 ui,
@@ -1652,6 +1711,9 @@ impl eframe::App for NebulaApp {
                                         "Registra rotación, escala y traslación; rechazo robusto con ≥6 tomas."
                                     }
                                     StackMode::Trails => "Combina sin alinear mediante máximo por canal.",
+                                    StackMode::Complete => {
+                                        "Apilado alineado (puntuales) + composición de trazas del mismo conjunto."
+                                    }
                                 },
                             );
                             widgets::slider(ui, "Sigma", &mut self.sigma, 0.5..=5.0, 2.5, 1, Track::Plain);
@@ -2182,7 +2244,14 @@ impl eframe::App for NebulaApp {
             {
                 self.status = format!("Error al preparar máscaras: {error:#}");
             }
-            let source_frame = self.stacked.as_ref().or_else(|| self.frames.first());
+            let active_trails = if self.stack_mode == StackMode::Complete && self.view_output == 1 {
+                self.stacked_trails.as_ref()
+            } else {
+                None
+            };
+            let source_frame = active_trails
+                .or_else(|| self.stacked.as_ref())
+                .or_else(|| self.frames.first());
             let display_frame = self
                 .developed
                 .as_ref()

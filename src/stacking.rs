@@ -9,6 +9,9 @@ const MAX_STARS: usize = 512;
 pub enum StackMode {
     Sky,
     Trails,
+    /// Nebulb "procesado completo": primary aligned sky stack plus a
+    /// secondary trail composition from the same set.
+    Complete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
